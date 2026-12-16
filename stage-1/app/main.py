@@ -3,11 +3,11 @@ from typing import Any
 
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from . import service
 from .auth import get_caller, require_deployment_access, require_role
-from .db import get_conn, init_db, tx
+from .db import init_db, tx
 from .idempotency import check_idempotency, store_idempotency
 from .validation import ApiError, err, error_response, expect_object, parse_after, parse_limit, reject_extra
 
@@ -83,12 +83,12 @@ def health() -> dict[str, str]:
 
 
 @app.post("/_test/reset")
-async def reset(request: Request) -> JSONResponse:
+async def reset(request: Request) -> Response:
     body = await parse_json_body(request)
     obj = expect_object(body)
     with tx() as conn:
         service.reset_state(conn, obj)
-    return JSONResponse(status_code=204, content=None)
+    return Response(status_code=204)
 
 
 @app.get("/_test/export")
@@ -99,12 +99,12 @@ def export_state() -> JSONResponse:
 
 
 @app.post("/_test/import")
-async def import_state(request: Request) -> JSONResponse:
+async def import_state(request: Request) -> Response:
     body = await parse_json_body(request)
     obj = expect_object(body)
     with tx() as conn:
         service.import_state(conn, obj)
-    return JSONResponse(status_code=204, content=None)
+    return Response(status_code=204)
 
 
 @app.post("/tokens")

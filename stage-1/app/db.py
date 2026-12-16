@@ -1,15 +1,14 @@
 import json
 import os
 import sqlite3
-import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
 
 DB_PATH = os.environ.get("DB_PATH", "/data/exposure.db")
-_lock = threading.RLock()
 
 
 def _connect() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -19,21 +18,10 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-_conn: sqlite3.Connection | None = None
-
-
-def get_conn() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-        _conn = _connect()
-    return _conn
-
-
 @contextmanager
 def tx(immediate: bool = True) -> Iterator[sqlite3.Connection]:
-    with _lock:
-        conn = get_conn()
+    conn = _connect()
+    try:
         conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
             yield conn
@@ -41,11 +29,13 @@ def tx(immediate: bool = True) -> Iterator[sqlite3.Connection]:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
-    with _lock:
-        conn = get_conn()
+    conn = _connect()
+    try:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -135,12 +125,20 @@ def init_db() -> None:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+    finally:
+        conn.close()
 
 
 def get_max_day(conn: sqlite3.Connection | None = None) -> int:
-    c = conn or get_conn()
-    row = c.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
-    return int(row["value"]) if row else 0
+    if conn is not None:
+        row = conn.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
+        return int(row["value"]) if row else 0
+    c = _connect()
+    try:
+        row = c.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
+        return int(row["value"]) if row else 0
+    finally:
+        c.close()
 
 
 def set_max_day(conn: sqlite3.Connection, day: int) -> None:

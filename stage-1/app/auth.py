@@ -1,17 +1,20 @@
 from typing import Any
 
-from .db import get_conn
+from .db import _connect
 from .validation import err
 
 
 def get_caller(token: str | None) -> dict[str, Any]:
     if not token:
         raise err(401, "unauthenticated", "missing bearer token")
-    conn = get_conn()
-    row = conn.execute(
-        "SELECT token, role, team_id, caller_scope, active FROM tokens WHERE token=? AND active=1",
-        (token,),
-    ).fetchone()
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT token, role, team_id, caller_scope, active FROM tokens WHERE token=? AND active=1",
+            (token,),
+        ).fetchone()
+    finally:
+        conn.close()
     if row is None:
         raise err(401, "unauthenticated", "unknown token")
     return {
