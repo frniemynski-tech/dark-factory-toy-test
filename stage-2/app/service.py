@@ -188,6 +188,12 @@ def export_state(conn) -> dict[str, Any]:
     }
 
 
+def _import_ecosystem(record: dict[str, Any], stage1: bool) -> str:
+    if stage1:
+        return "plain"
+    return parse_ecosystem_optional(record)
+
+
 def import_state(conn, body: dict[str, Any]) -> None:
     if not isinstance(body, dict):
         raise err(422, "validation_failed", "import document must be object")
@@ -291,11 +297,10 @@ def import_state(conn, body: dict[str, Any]) -> None:
             if stage1:
                 reject_extra(po, {"package","version"}, "package entry")
                 require_fields(po, {"package","version"}, "package entry")
-                eco = "plain"
             else:
                 reject_extra(po, {"ecosystem","package","version"}, "package entry")
                 require_fields(po, {"package","version"}, "package entry")
-                eco = parse_ecosystem_optional(po)
+            eco = _import_ecosystem(po, stage1)
             pkg = parse_name(po["package"], "package")
             ver = parse_version(po["version"], eco, "version")
             key = (eco, pkg)
@@ -309,11 +314,10 @@ def import_state(conn, body: dict[str, Any]) -> None:
         if stage1:
             reject_extra(ro, {"package","version","day"}, "release")
             require_fields(ro, {"package","version","day"}, "release")
-            eco = "plain"
         else:
             reject_extra(ro, {"ecosystem","package","version","day"}, "release")
             require_fields(ro, {"package","version","day"}, "release")
-            eco = parse_ecosystem_optional(ro)
+        eco = _import_ecosystem(ro, stage1)
         pkg = parse_name(ro["package"], "package")
         ver = parse_version(ro["version"], eco, "version")
         day = parse_day(ro["day"], "day")
@@ -326,11 +330,10 @@ def import_state(conn, body: dict[str, Any]) -> None:
         if stage1:
             reject_extra(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             require_fields(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
-            eco = "plain"
         else:
             reject_extra(ao, {"advisory_id","ecosystem","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             require_fields(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
-            eco = parse_ecosystem_optional(ao)
+        eco = _import_ecosystem(ao, stage1)
         aid = parse_id(ao["advisory_id"], "advisory_id")
         pkg = parse_name(ao["package"], "package")
         ranges = parse_ranges(ao["ranges"], eco)
@@ -358,11 +361,10 @@ def import_state(conn, body: dict[str, Any]) -> None:
             if stage1:
                 reject_extra(uo, {"deployment_id","package","version"}, "upgrade")
                 require_fields(uo, {"deployment_id","package","version"}, "upgrade")
-                eco = "plain"
             else:
                 reject_extra(uo, {"deployment_id","ecosystem","package","version"}, "upgrade")
                 require_fields(uo, {"deployment_id","package","version"}, "upgrade")
-                eco = parse_ecosystem_optional(uo)
+            eco = _import_ecosystem(uo, stage1)
             norm_up.append({"deployment_id": parse_id(uo["deployment_id"], "upgrade.deployment_id"),
                             "ecosystem": eco,
                             "package": parse_name(uo["package"], "upgrade.package"),
@@ -374,11 +376,10 @@ def import_state(conn, body: dict[str, Any]) -> None:
         if stage1:
             reject_extra(eo, {"deployment_id","advisory_id","package","opened_day","fix_by","closed_day"}, "exposure")
             require_fields(eo, {"deployment_id","advisory_id","package","opened_day","fix_by","closed_day"}, "exposure")
-            eco = "plain"
         else:
             reject_extra(eo, {"deployment_id","advisory_id","ecosystem","package","opened_day","fix_by","closed_day"}, "exposure")
             require_fields(eo, {"deployment_id","advisory_id","package","opened_day","fix_by","closed_day"}, "exposure")
-            eco = parse_ecosystem_optional(eo)
+        eco = _import_ecosystem(eo, stage1)
         dep_id = parse_id(eo["deployment_id"], "deployment_id")
         adv_id = parse_id(eo["advisory_id"], "advisory_id")
         pkg = parse_name(eo["package"], "package")

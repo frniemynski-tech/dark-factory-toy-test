@@ -26,6 +26,14 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/c/exposure-result && curl -s -o - -w '\nHTTP 
 wsl -d Ubuntu -- bash -lc "cd /mnt/c/exposure-result && curl -s -X POST http://localhost:18080/_test/reset -H 'Content-Type: application/json' -d '{"teams":[{"team_id":"t1","token":"teamtok"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,3]}],"feed_token":"feedtok","scanner_token":"scantok","ops_token":"opstok"}' -w 'HTTP %{http_code}\n'"
 ```
 
+## Stage-1 import regression test
+
+```bash
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/exposure-result && BASE_URL=http://localhost:18080 python3 stage-2/tests/test_stage1_import.py"
+```
+
+The test posts the captured real stage-1 export fixture in `stage-2/tests/stage1_export.json` to `POST /_test/import`, then verifies all package-bearing records default to `plain`, pre-export idempotency responses replay exactly, and stage-2 export/import round-trip still works.
+
 ## Stop
 
 ```bash
