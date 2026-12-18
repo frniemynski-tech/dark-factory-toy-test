@@ -2,3 +2,4 @@
 *.pyc
 .pytest_cache/
 *.db
+stage-4/SPEC_STAGE_4.md
