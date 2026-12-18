@@ -53,7 +53,8 @@ The verification process involves running the provided harness against the appli
     wsl -- Ubuntu -- bash -lc "python -m harness run --track exposure --repo /mnt/c/exposure-result --stage 4 --mode isolated"
     ```
 
-    **Note:** If the harness is not available or `python -m harness` fails, manual verification of the API endpoints using `curl` or a similar tool is required.
+    **Note:** The verification harness requires Python to be installed and accessible in the WSL environment. If `python` is not found, ensure Python 3 is installed in your WSL distribution (e.g., Ubuntu) by running `sudo apt update && sudo apt install python3`.
+    Alternatively, manual verification of the API endpoints using `curl` or a similar tool is required.
 
 ## Manual API Verification (if harness fails or is unavailable)
 
