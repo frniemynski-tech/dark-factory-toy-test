@@ -1130,9 +1130,13 @@ def _search_closing_set(conn, running: dict[tuple[str, str], str], start: dict[t
         holder, dep, req = problem
         options: list[tuple[tuple[str, str], str]] = []
         for v in _released_versions(conn, dep[0], dep[1]):
+            if _is_yanked(conn, dep[0], dep[1], v):
+                continue
             if (dep, v) not in chosen and dep in sim and compare_versions(dep[0], v, sim[dep]) > 0 and _req_holds(req, v):
                 options.append((dep, v))
         for v in _released_versions(conn, holder[0], holder[1]):
+            if _is_yanked(conn, holder[0], holder[1], v):
+                continue
             if (holder, v) not in chosen and holder in sim and compare_versions(holder[0], v, sim[holder]) > 0:
                 options.append((holder, v))
         for k, v in options:
