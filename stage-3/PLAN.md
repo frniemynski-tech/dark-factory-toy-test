@@ -1,44 +1,40 @@
-﻿# Stage 3 Plan (Exposure)
+﻿# Stage 3 Fix Plan (planner)
 
-## Scope
-Extend `stage-2` into `stage-3` (same Python/FastAPI/SQLite stack, same Docker layout). No UI changes required; keep Stage-2 dashboard working. Stage-1/2 behavior remains unless explicitly extended below.
+## Context
+- Repo: `C:\exposure-result`, active stage: `stage-3` (extends stage-1/2). Current HEAD: `18d863d3c6c80043ecf6191e70aab33001c7c89c`.
+- Harness (`python -m harness run --track exposure --repo /mnt/c/exposure-result --stage 3 --mode isolated`) passes stage 1/2, fails stage 3 with:
+  1. `POST /releases` => 422 `unknown field(s) in requires[0]: ['range']` (harness sends `requires[].range`).
+  2. Historical `as_of` reads return current state instead of historical snapshots (e.g. version `1.1.0` instead of `1.0.0`, `criticality 4` instead of `1`).
 
-## Data/model changes
-- `releases`: add `requires_json TEXT NOT NULL DEFAULT '[]'`. Each require is `{ "ecosystem":"plain|wren|heron|crane", "package":"<name>", "version":"<version-text>" }` (ecosystem optional on input => `plain`; version validated per ecosystem; same (ecosystem,package) duplicate in requires => 422).
-- `exposures`: add `via_json TEXT NOT NULL DEFAULT '[]'` storing dependency path/cause objects for the open exposure: `[{ "ecosystem":..., "package":..., "version":... }]` (ordered deterministic: direct vulnerable package first, then required packages in declared order). Keep existing fields.
-- `meta`: add `as_of_floor INTEGER NOT NULL DEFAULT 0` (max day observed in imported/exported state; also advanced by accepted writes as before via `max_day`).
-- Export format becomes `exposure-stage3` v3 including new fields and `as_of_floor`. Import accepts stage-1, stage-2, and stage-3 exports:
-  - stage-1: default ecosystem plain (existing), requires=[], via=[], as_of_floor=max_day from doc (or 0).
-  - stage-2: requires/via default [], as_of_floor=max_day from doc (or 0).
-  - stage-3: full fidelity. Imported idempotency replay stays exact.
+## Required fixes (preserve stage-1/2 behavior)
 
-## API deltas
-- `POST /releases` body adds optional `requires` list (default `[]`). Stored release response includes `requires` normalized (ecosystem defaulted, versions as raw). Duplicate/same-version conflict remains 409.
-- `GET /_test/export` includes `requires` on releases, `via` on exposures/plans as needed, and `as_of_floor`.
-- `POST /_test/import` accepts stage-2 and stage-3 (and still stage-1) per above; rejects unknown/invalid with 422 and no state change.
-- New query param `as_of` (integer day >=0) on `GET /exposures`, `GET /summary`, `GET /deployments/{deployment_id}`:
-  - validate int >=0 else 422.
-  - `as_of` < `as_of_floor` => 422 `stale_time` (or validation_failed only if spec says; choose 409 stale_time to align with time-floor semantics) with message "as_of is before floor".
-  - response reflects state as known at day `as_of` (no mutation): exposures open/overdue/exploited evaluated against `as_of`; summary counts/weights use `as_of`; deployment `last_scan_day`/packages reflect latest scan with day <= as_of (if none, packages=[] and last_scan_day null). Existing endpoints without `as_of` keep current behavior (use max_day/current state).
+### 1) `requires` accepts `range` (and remains backward-compatible)
+- `app/validation.py::parse_requires`: allow each requires item fields `{ecosystem?, package, version? , range?}` (unknowns still 422). Require `package` and at least one of `version` or `range` (or accept the harness shape: package + range). If `range` present, validate as a range object using existing `parse_range` for the item's ecosystem (same introduced/fixed/null rules, introduced < fixed, ecosystem version validation). If `version` present, validate as before. Normalize stored/echoed requires to include the fields provided (ecosystem default `plain`; keep `version` when given; keep `range` when given). Duplicate detection remains same (ecosystem,package) pair.
+- `app/service.create_release` / export/import must round-trip the normalized requires (including `range`). `import_state` stage-3 requires parsing must accept `range`.
+- `app/exposure._build_via` and dependency planning (`_resolve_target_closure`, closure/plan logic) must treat a requirement as satisfied by a package version when: exact `version` matches (existing), OR `range` matches (`version_in_range`). For planning closure resolution over a `range` requirement, pick a deterministic satisfying released, non-yanked version (prefer the installed version if it satisfies; else the lowest/highest per existing deterministic ordering used for upgrades—use lowest version >= introduced that satisfies range and is released/non-yanked, consistent with existing sort key) so dependency-aware plans remain satisfiable/valid. Do not break existing exact-version requires behavior.
 
-## Dependency-aware validity & planning
-- A release is install-eligible for planning only if every required (ecosystem,package,version-same) release exists and is not yanked, and requirements are recursively satisfiable (no missing/yanked requirement in closure). Cycles in required graph: treat as not satisfiable for planning.
-- Exposure `via`: when scan/advisory makes a package vulnerable, exposure is direct (`via` starts with the vulnerable package itself). Additionally, if a deployment runs package P whose installed version requires vulnerable package V (same version resolution by same-version), record via chain showing P -> V; planner/checker acceptance uses direct-via minimum (include vulnerable package) and keeps deterministic serialization.
-- Plan validity/slot rule (Stage 3): upgrades must form a dependency-valid set. For each planned upgrade target, include/ensure required dependency upgrades in same plan when current deployment versions do not satisfy them; slot counting follows Stage-2 ecosystem grouping rule (shared slot for same ecosystem/package/target same-version for wren/heron/crane; plain counts per upgrade). A candidate upgrade is invalid if any required release is missing/yanked or would violate frozen/yanked constraints. Planner selects deterministic oldest-closing feasible target set under slot cap; if cannot satisfy dependencies within cap, skip candidate.
+### 2) True `as_of` historical snapshots
+- Persist history (add tables in `db.py` with migration/CREATE IF NOT EXISTS):
+  - `deployment_scans(id INTEGER PK, deployment_id TEXT, day INTEGER, packages_json TEXT)` append one row per accepted scan (store normalized packages list).
+  - `deployment_changes(id INTEGER PK, deployment_id TEXT, day INTEGER, criticality INTEGER, windows_json TEXT)` append on accepted change and on reset/import initial state.
+- `scan_deployment`: after validating, insert scan snapshot (day, packages) in addition to updating current deployment_packages/last_scan_day; then recompute exposures as today.
+- `change_deployment`: record change row (day, new criticality/windows reflecting full state after change) in addition to updating deployments.
+- `reset_state` / `import_state`: rebuild history tables. For reset, insert an initial change row per deployment (day=0, initial criticality/windows) and no scans. For import, accept optional `deployment_scans`/`deployment_changes` arrays when present (stage-3 v3) but remain backward-compatible with stage-1/2/3 docs missing them by reconstructing minimal history: one change row per deployment using current criticality/windows at day 0 (or max_day) and one scan snapshot per deployment that has `last_scan_day` not null / packages non-empty using its current packages and `last_scan_day` (so as_of >= last_scan_day works; pre-scan as_of returns empty/null as before).
+- `get_deployment(conn, id, as_of)`: when `as_of` given, select latest scan with `day <= as_of` for packages/last_scan_day (empty/null if none). Select latest change with `day <= as_of` (fallback to current row) for `criticality/windows`. Current (no as_of) behavior unchanged.
+- `list_exposures` / `get_summary`: when `as_of` given, evaluate against deployment/package/criticality state as of `as_of` (use scan snapshot for package version; use change snapshot for criticality). Keep exposure open/closed filtering by opened_day/closed_day as now. Ensure version reported is the version from the as_of scan snapshot (not current). Summary risk/overdue/exploited_open must use as_of-criticality and as_of package context.
+- Export (v3) should include `deployment_scans` and `deployment_changes` for fidelity; import must accept them. Bump no format name (still exposure-stage3 v3) but include the new arrays.
 
-## Starting policy update
-- Apply Stage-2 policy but dependency-aware: when choosing an upgrade for an exposure, pick oldest closing released, non-yanked, dependency-satisfiable target whose full required upgrade closure fits remaining slots and respects freeze/window rules; never schedule yanked/missing dependency; prefer fewer added dependency upgrades only as tie-break after existing ranking (weight desc, deployment_id asc, advisory_id asc, target version asc, dependency-upgrade-count asc).
+## Acceptance
+- `POST /releases` accepts requires items with `range` (ecosystem defaults plain) and echoes/stores them; unknown fields still 422; duplicate (ecosystem,package) still 422.
+- `GET /deployments/{id}?as_of=...`, `/exposures?as_of=...`, `/summary?as_of=...` reflect historical scan/change state (versions/criticality) at as_of; `as_of < as_of_floor` => 409 stale_time.
+- Stage 1/2 regressions remain green; stage 3 harness passes.
+- Real evidence: build/run logs, `python -m pytest`/targeted checks as available, and harness output. Commit all stage-3 fixes with a full 40-char SHA.
 
-## Files to change
-- `stage-3/app/db.py` (schema/migration columns + as_of_floor meta), `service.py`, `main.py`, `exposure.py`, `validation.py` as needed.
-- `stage-3/API_CONTRACT.md`, `stage-3/RUN.md`, `stage-3/PLAN.md` (this file) updated for Stage 3.
-- Docker image tag/names in RUN.md use `exposure-stage3` / container `exposure3` / volume `exposure3-data`.
-
-## Acceptance (checker)
-- Docker build/run on PORT=8080 works; `/health` 200.
-- Stage-2 regression still passes (ecosystems/version rules, yanks/freezes, idempotency, dashboard).
-- `POST /releases` accepts/stores/returns `requires`; validation rejects bad ecosystem/version/shape/duplicates.
-- `as_of` supported on `/exposures`, `/summary`, `/deployments/{id}`; before floor rejected; historical view matches recorded state at as_of.
-- Export/import: stage-2 export imports into stage-3 with defaults (`requires=[]`, `via` default, `as_of_floor` set) and idempotency replay preserved; stage-3 round-trip preserves new fields.
-- Dependency-aware plans: no yanked/missing dependency targets; shared-slot grouping preserved; frozen deployments excluded; deterministic.
-- Real evidence required: build logs, run/health, API transcripts/tests, and final git commit SHA.
+## Files to touch (minimum)
+- `stage-3/app/validation.py`
+- `stage-3/app/service.py`
+- `stage-3/app/exposure.py` (if via/range matching needed)
+- `stage-3/app/db.py` (history tables/migrations)
+- `stage-3/app/main.py` only if needed (as_of plumbing already present)
+- `stage-3/API_CONTRACT.md` (document range + history export fields)
+- `stage-3/tests/` add/adjust focused tests if helpful

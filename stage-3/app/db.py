@@ -135,6 +135,19 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             response_json TEXT NOT NULL,
             PRIMARY KEY (caller_scope, idem_key)
         );
+        CREATE TABLE IF NOT EXISTS deployment_scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            deployment_id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            packages_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS deployment_changes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            deployment_id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            criticality INTEGER NOT NULL,
+            windows_json TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_releases_pkg ON releases(ecosystem, package);
         CREATE INDEX IF NOT EXISTS idx_advisories_pkg ON advisories(ecosystem, package);
         CREATE INDEX IF NOT EXISTS idx_exposures_dep_adv_closed ON exposures(deployment_id, advisory_id, closed_day);
@@ -143,6 +156,8 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_deployments_team ON deployments(team_id);
         CREATE INDEX IF NOT EXISTS idx_freezes_dep ON freezes(deployment_id, from_day, until_day);
         CREATE INDEX IF NOT EXISTS idx_yanks_pkg ON yanks(ecosystem, package);
+        CREATE INDEX IF NOT EXISTS idx_dep_scans_dep_day ON deployment_scans(deployment_id, day, id);
+        CREATE INDEX IF NOT EXISTS idx_dep_changes_dep_day ON deployment_changes(deployment_id, day, id);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_exposures_open_unique
             ON exposures(deployment_id, advisory_id) WHERE closed_day IS NULL;
         """

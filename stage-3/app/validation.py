@@ -195,25 +195,33 @@ def parse_as_of(v: str | None) -> int | None:
     return n
 
 
-def parse_requires(v: Any, ctx: str = "requires") -> list[dict[str, Any]]:
+def parse_requires(v: Any, ctx: str = "requires", default_ecosystem: str = "plain") -> list[dict[str, Any]]:
     if v is None:
         return []
     if not isinstance(v, list):
         raise err(422, "validation_failed", f"{ctx} must be a list")
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    if default_ecosystem not in ECOSYSTEMS:
+        raise err(422, "validation_failed", "invalid default ecosystem")
     for i, item in enumerate(v):
         ro = expect_object(item, f"{ctx}[{i}]")
-        reject_extra(ro, {"ecosystem", "package", "version"}, f"{ctx}[{i}]")
-        require_fields(ro, {"package", "version"}, f"{ctx}[{i}]")
-        ecosystem = parse_ecosystem_optional(ro, f"{ctx}[{i}].ecosystem")
+        reject_extra(ro, {"ecosystem", "package", "version", "range"}, f"{ctx}[{i}]")
+        require_fields(ro, {"package"}, f"{ctx}[{i}]")
+        if "version" not in ro and "range" not in ro:
+            raise err(422, "validation_failed", f"{ctx}[{i}] must include version or range")
+        ecosystem = parse_ecosystem_value(ro["ecosystem"], f"{ctx}[{i}].ecosystem") if "ecosystem" in ro else default_ecosystem
         package = parse_name(ro["package"], f"{ctx}[{i}].package")
-        version = parse_version(ro["version"], ecosystem, f"{ctx}[{i}].version")
         key = (ecosystem, package)
         if key in seen:
             raise err(422, "validation_failed", f"duplicate require in {ctx}: {ecosystem}/{package}")
         seen.add(key)
-        out.append({"ecosystem": ecosystem, "package": package, "version": version})
+        norm: dict[str, Any] = {"ecosystem": ecosystem, "package": package}
+        if "version" in ro:
+            norm["version"] = parse_version(ro["version"], ecosystem, f"{ctx}[{i}].version")
+        if "range" in ro:
+            norm["range"] = parse_range(ro["range"], ecosystem, f"{ctx}[{i}].range")
+        out.append(norm)
     return out
 
 

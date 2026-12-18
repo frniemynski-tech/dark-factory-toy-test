@@ -44,37 +44,51 @@ def load_advisory_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _build_via(conn, deployment_id: str, vulnerable_ecosystem: str, vulnerable_package: str, vulnerable_version: str) -> list[dict[str, Any]]:
-    # direct vulnerable package first
-    via: list[dict[str, Any]] = [{"ecosystem": vulnerable_ecosystem, "package": vulnerable_package, "version": vulnerable_version}]
-    # include deterministic dependency cause path when dependency-sourced:
-    # find packages installed on deployment that directly require this vulnerable package/version (same version)
+def _find_exact_release(conn, ecosystem: str, package: str, version: str) -> Any | None:
+    rows = conn.execute("SELECT ecosystem, package, version, requires_json FROM releases WHERE ecosystem=? AND package=?", (ecosystem, package)).fetchall()
+    for row in rows:
+        if compare_versions(ecosystem, row["version"], version) == 0:
+            return row
+    return None
+
+
+def _build_via(conn, deployment_id: str, vulnerable_ecosystem: str, vulnerable_package: str, vulnerable_version: str) -> list[str]:
     dep_rows = conn.execute(
         "SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id=? ORDER BY ecosystem ASC, package ASC",
         (deployment_id,),
     ).fetchall()
-    for p in dep_rows:
-        if p["ecosystem"] == vulnerable_ecosystem and p["package"] == vulnerable_package and p["version"] == vulnerable_version:
-            continue
-        rel = conn.execute(
-            "SELECT requires_json FROM releases WHERE ecosystem=? AND package=? AND version=?",
-            (p["ecosystem"], p["package"], p["version"]),
-        ).fetchone()
-        if rel is None:
-            continue
-        reqs = jload(rel["requires_json"] or "[]")
-        for req in reqs:
-            if req.get("ecosystem", "plain") == vulnerable_ecosystem and req.get("package") == vulnerable_package:
-                # same-version match?
-                if req.get("version") == vulnerable_version:
-                    # path: requiring package then vulnerable package
-                    candidate = [
-                        {"ecosystem": p["ecosystem"], "package": p["package"], "version": p["version"]},
-                        {"ecosystem": vulnerable_ecosystem, "package": vulnerable_package, "version": vulnerable_version},
-                    ]
-                    # prefer shortest/deterministic; keep first found
-                    return candidate
-    return via
+    running = {(r["ecosystem"], r["package"]): r["version"] for r in dep_rows}
+    if not running:
+        return []
+    edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for (eco, pkg), ver in running.items():
+        rel = _find_exact_release(conn, eco, pkg, ver)
+        deps: list[tuple[str, str]] = []
+        if rel is not None:
+            for req in jload(rel["requires_json"] or "[]"):
+                req_eco = req.get("ecosystem", "plain")
+                dep_key = (req_eco, req["package"])
+                if dep_key in running:
+                    deps.append(dep_key)
+        edges[(eco, pkg)] = deps
+    required = {dep for deps in edges.values() for dep in deps}
+    target = (vulnerable_ecosystem, vulnerable_package)
+    via: set[str] = set()
+    for top in sorted(set(running) - required):
+        seen: set[tuple[str, str]] = set()
+        stack = [top]
+        reached = False
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key == target:
+                reached = True
+            stack.extend(edges[key])
+        if reached:
+            via.add(top[1])
+    return sorted(via)
 
 
 def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> None:
