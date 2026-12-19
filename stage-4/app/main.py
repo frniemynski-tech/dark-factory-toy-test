@@ -309,44 +309,13 @@ async def post_advisory_exploited(advisory_id: str, request: Request, authorizat
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 
-@app.post("/advisories/{advisory_id}/amendments")
-async def post_advisory_amendments(
-    advisory_id: str,
-    request: Request,
-    authorization: str | None = Header(default=None),
-    idempotency_key: str | None = Header(default=None),
-) -> JSONResponse:
+@app.get("/advisories/{advisory_id}")
+def get_advisory(advisory_id: str, authorization: str | None = Header(default=None)) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
-    require_role(caller, {"feed"})
-    key = require_idempotency_key(idempotency_key)
+    require_role(caller, {"ops"})
     with tx(immediate=False) as conn:
-        service.ensure_advisory_exists(conn, advisory_id)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        service.ensure_advisory_exists(conn, advisory_id) # Re-check to be safe within tx
-        return service.amend_advisory(conn, advisory_id, obj)
-    return handle_idempotent(request.url.path, obj, caller, key, compute)
-
-@app.post("/advisories/{advisory_id}/withdrawal")
-async def post_advisory_withdrawal(
-    advisory_id: str,
-    request: Request,
-    authorization: str | None = Header(default=None),
-    idempotency_key: str | None = Header(default=None),
-) -> JSONResponse:
-    caller = get_caller(get_bearer(authorization))
-    require_role(caller, {"feed"})
-    key = require_idempotency_key(idempotency_key)
-    with tx(immediate=False) as conn:
-        service.ensure_advisory_exists(conn, advisory_id)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        service.ensure_advisory_exists(conn, advisory_id) # Re-check to be safe within tx
-        return service.withdraw_advisory(conn, advisory_id, obj)
-    return handle_idempotent(request.url.path, obj, caller, key, compute)
-
+        adv = service.get_advisory(conn, advisory_id)
+    return JSONResponse(status_code=200, content={"advisory": adv})
 
 
 @app.post("/deployments/{deployment_id}/scans")
@@ -399,7 +368,6 @@ def get_exposures(
     limit: str | None = Query(default=None),
     after: str | None = Query(default=None),
     as_of: str | None = Query(default=None),
-    known: str | None = Query(default=None),
 ) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
     require_role(caller, {"team", "ops"})
@@ -407,7 +375,7 @@ def get_exposures(
     aft = parse_after(after)
     eco = parse_ecosystem_value(ecosystem) if ecosystem is not None else None
     asof = parse_as_of(as_of)
-    known_day = parse_day(known) if known is not None else None    with tx(immediate=False) as conn:
+    with tx(immediate=False) as conn:
         if deployment_id is not None:
             dep = service.get_deployment_row(conn, deployment_id)
             require_deployment_access(caller, dep)
@@ -448,29 +416,14 @@ async def post_plans(request: Request, authorization: str | None = Header(defaul
     obj = expect_object(body)
     def compute(conn):
         return service.create_plan(conn, obj)
-@app.post("/acceptances")
-async def post_acceptances(
-    request: Request,
-    authorization: str | None = Header(default=None),
-    idempotency_key: str | None = Header(default=None),
-) -> JSONResponse:
-    caller = get_caller(get_bearer(authorization))
-    # Role check: 'team' or 'ops' allowed to accept risk
-    require_role(caller, {"team", "ops"})
-    key = require_idempotency_key(idempotency_key)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        # service.accept_risk will perform validation and insertion
-        return service.accept_risk(conn, obj)
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
-    known: str | None = Query(default=None),
-) -> JSONResponse:
+
+@app.get("/summary")
+def get_summary(authorization: str | None = Header(default=None), as_of: str | None = Query(default=None)) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
     require_role(caller, {"ops"})
     asof = parse_as_of(as_of)
-    known_day = parse_day(known) if known is not None else None
     with tx(immediate=False) as conn:
-        s = service.get_summary(conn, as_of=asof, known=known_day)
+        s = service.get_summary(conn, as_of=asof)
     return JSONResponse(status_code=200, content=s)
