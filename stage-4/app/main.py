@@ -471,9 +471,10 @@ async def post_plans(request: Request, authorization: str | None = Header(defaul
     def compute(conn):
         try:
             # Wrap service.create_plan call in try-except for robust error handling
-            # According to PLAN.md, date/time handling and error prevention are crucial.
+            # PLAN.md requires this for plan operations.
             return service.create_plan(conn, obj)
         except Exception as e:
+            # Log the error for debugging, re-raise as internal error
             print(f"Error in compute for /plans: {e}") # Using print for logging
             raise err(500, "internal_error", "internal error during plan creation") from e
     return handle_idempotent(request.url.path, obj, caller, key, compute)
