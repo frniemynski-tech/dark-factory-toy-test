@@ -329,12 +329,8 @@ async def post_advisory_amendments(advisory_id: str, request: Request, authoriza
     body = await parse_json_body(request)
     obj = expect_object(body)
     def compute(conn):
-        try:
-            # ensure_advisory_exists is called inside amend_advisory
-            return service.amend_advisory(conn, advisory_id, obj)
-        except Exception as e:
-            print(f"Error in compute for /advisories/{{advisory_id}}/amendments: {e}") # Using print for logging
-            raise err(500, "internal_error", "internal error during advisory amendment") from e
+        # ensure_advisory_exists is called inside amend_advisory
+        return service.amend_advisory(conn, advisory_id, obj)
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 # POST /advisories/{advisory_id}/withdrawal
@@ -346,12 +342,8 @@ async def post_advisory_withdrawal(advisory_id: str, request: Request, authoriza
     body = await parse_json_body(request)
     obj = expect_object(body)
     def compute(conn):
-        try:
-            # ensure_advisory_exists is called inside withdraw_advisory
-            return service.withdraw_advisory(conn, advisory_id, obj)
-        except Exception as e:
-            print(f"Error in compute for /advisories/{{advisory_id}}/withdrawal: {e}")
-            raise err(500, "internal_error", "internal error during advisory withdrawal") from e
+        # ensure_advisory_exists is called inside withdraw_advisory
+        return service.withdraw_advisory(conn, advisory_id, obj)
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 # POST /acceptances
@@ -363,12 +355,8 @@ async def post_acceptances(request: Request, authorization: str | None = Header(
     body = await parse_json_body(request)
     obj = expect_object(body)
     def compute(conn):
-        try:
-            # ensure_deployment_exists and require_deployment_access logic are handled within create_acceptance
-            return service.create_acceptance(conn, caller, obj)
-        except Exception as e:
-            print(f"Error in compute for /acceptances: {e}")
-            raise err(500, "internal_error", "internal error during acceptance creation") from e
+        # ensure_deployment_exists and require_deployment_access logic are handled within create_acceptance
+        return service.create_acceptance(conn, caller, obj)
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 
@@ -469,14 +457,7 @@ async def post_plans(request: Request, authorization: str | None = Header(defaul
     body = await parse_json_body(request)
     obj = expect_object(body)
     def compute(conn):
-        try:
-            # Wrap service.create_plan call in try-except for robust error handling
-            # PLAN.md requires this for plan operations.
-            return service.create_plan(conn, obj)
-        except Exception as e:
-            # Log the error for debugging, re-raise as internal error
-            print(f"Error in compute for /plans: {e}") # Using print for logging
-            raise err(500, "internal_error", "internal error during plan creation") from e
+        return service.create_plan(conn, obj)
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 
