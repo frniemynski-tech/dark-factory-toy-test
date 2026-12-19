@@ -96,6 +96,52 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
     params.append(advisory_id)
     conn.execute("UPDATE advisories SET " + ", ".join(updates) + " WHERE advisory_id=?", tuple(params))
     row2 = _ensure_advisory_row(conn, advisory_id)
+
+    # Recompute exposures for this advisory across deployments carrying the package.
+    advisory = advisory_obj(row2)
+    from .exposure import advisory_matches_version, _build_via, fix_by_for
+    dep_rows = conn.execute(
+        "SELECT deployment_id, version FROM deployment_packages WHERE ecosystem=? AND package=?",
+        (advisory["ecosystem"], advisory["package"]),
+    ).fetchall()
+    seen_deps = set()
+    for dep in dep_rows:
+        dep_id = dep["deployment_id"]
+        seen_deps.add(dep_id)
+        version = dep["version"]
+        matches = advisory_matches_version(advisory, version)
+        open_row = conn.execute(
+            "SELECT id FROM exposures WHERE deployment_id=? AND advisory_id=? AND closed_day IS NULL",
+            (dep_id, advisory_id),
+        ).fetchone()
+        if matches and open_row is None:
+            fb = fix_by_for(day, advisory["severity"])
+            via = _build_via(conn, dep_id, advisory["ecosystem"], advisory["package"], version)
+            conn.execute(
+                """
+                INSERT INTO exposures(deployment_id, advisory_id, ecosystem, package, opened_day, fix_by, closed_day, via_json)
+                VALUES(?,?,?,?,?,?,NULL,?)
+                """,
+                (dep_id, advisory_id, advisory["ecosystem"], advisory["package"], day, fb, jdump(via)),
+            )
+        elif (not matches) and open_row is not None:
+            conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, open_row["id"]))
+
+    # Also close any open exposures on deployments that no longer have this package.
+    open_rows = conn.execute(
+        "SELECT id, deployment_id FROM exposures WHERE advisory_id=? AND closed_day IS NULL",
+        (advisory_id,),
+    ).fetchall()
+    for ex in open_rows:
+        if ex["deployment_id"] in seen_deps:
+            continue
+        has_pkg = conn.execute(
+            "SELECT 1 FROM deployment_packages WHERE deployment_id=? AND ecosystem=? AND package=?",
+            (ex["deployment_id"], advisory["ecosystem"], advisory["package"]),
+        ).fetchone()
+        if has_pkg is None:
+            conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, ex["id"]))
+
     record_event(conn, day, "advisory_amend", f"/advisories/{advisory_id}/amendments", {"advisory_id": advisory_id, **body})
     set_max_day(conn, day)
     return 200, {"advisory": advisory_obj(row2)}
