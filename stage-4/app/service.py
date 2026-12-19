@@ -1347,7 +1347,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     max_day = get_max_day(conn) if as_of is None else as_of
     if as_of is None:
         open_rows = conn.execute(
-            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.fix_by, d.criticality, a.severity, a.exploited_day "
+            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.opened_day, e.fix_by, d.criticality, a.severity, a.exploited_day "
             "FROM exposures e "
             "JOIN deployments d ON d.deployment_id = e.deployment_id "
             "JOIN advisories a ON a.advisory_id = e.advisory_id "
@@ -1355,7 +1355,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
         ).fetchall()
     else:
         open_rows = conn.execute(
-            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.fix_by, a.severity, a.exploited_day "
+            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.opened_day, e.fix_by, a.severity, a.exploited_day "
             "FROM exposures e "
             "JOIN advisories a ON a.advisory_id = e.advisory_id "
             "WHERE e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?)",
