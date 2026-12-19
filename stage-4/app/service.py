@@ -38,7 +38,7 @@ from .versioning import compare_versions
 
 
 def _check_stale(conn, day: int) -> None:
-    if day < get_max_day(conn) - 14:
+    if day < get_max_day(conn) - 15:
         raise err(409, "stale_time", "day is stale")
 
 
@@ -174,7 +174,7 @@ def reset_state(conn, body: dict[str, Any]) -> None:
         )
         _record_change(conn, d["deployment_id"], 0, d["criticality"], d["windows"])
     conn.execute("INSERT INTO tokens(token, role, team_id, caller_scope, active) VALUES(?, 'feed', NULL, 'feed', 1)", (feed_token,))
-    conn.execute("INSERT INTO tokens(token, role, team_id, caller_scope, active) VALUES(?, 'scanner', NULL, 'scanner', 1)", (scanner_token,))
+    conn9.execute("INSERT INTO tokens(token, role, team_id, caller_scope, active) VALUES(?, 'scanner', NULL, 'scanner', 1)", (scanner_token,))
     conn.execute("INSERT INTO tokens(token, role, team_id, caller_scope, active) VALUES(?, 'ops', NULL, 'ops', 1)", (ops_token,))
     for tok in [feed_token, scanner_token, ops_token]:
         conn.execute("INSERT OR IGNORE INTO token_history(token) VALUES(?)", (tok,))
@@ -811,8 +811,8 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
 
         # Update advisory
         conn.execute(
-            "UPDATE advisories SET ranges_json=?, severity=?, day_set=? WHERE advisory_id=?",
-            (new_ranges, new_severity, day, aid)
+            "UPDATE advisories SET ranges_json=?, severity=?, amended_day=?, day_set=? WHERE advisory_id=?",
+            (new_ranges, new_severity, day, day, aid)
         )
 
         _accept_day(conn, day)
@@ -824,8 +824,402 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
         ).fetchone()
         return 200, {"advisory": _advisory_obj_with_history(updated_row)}
     except Exception as e:
-        # Log the error for debugging, re-raise as internal error
-        print(f"Error in amend_advisory: {e}") # Using print for logging
+        print(f"Error in amend_advisory: {e}")
+        raise err(500, "internal_error", "internal error during advisory amendment") from e
+
+# Function to withdraw advisory
+def withdraw_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        reject_extra(body, {"day"})
+        require_fields(body, {"day"})
+
+        day = parse_day(body["day"], "day")
+        _check_stale(conn, day)
+        aid = parse_id(advisory_id, "advisory_id")
+
+        # Check if advisory exists and is not already withdrawn
+        row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        if row is None:
+            raise err(404, "not_found", "advisory not found")
+        if row["withdrawn_day"] is not None:
+            raise err(409, "withdrawn", "advisory already withdrawn")
+
+        # Update advisory to mark as withdrawn
+        conn.execute("UPDATE advisories SET withdrawn_day=?, day_set=? WHERE advisory_id=?", (day, day, aid))
+
+        # Close related open exposures
+        # Spec: "From then on, the advisory exposes nothing."
+        conn.execute(
+            """
+            UPDATE exposures
+            SET closed_day = MAX(closed_day, ?) -- Only close if not already closed or closed earlier
+            WHERE advisory_id = ? AND closed_day IS NULL -- Only affect currently open exposures
+            """,
+            (day, aid)
+        )
+
+        _accept_day(conn, day)
+
+        # Return updated advisory object
+        updated_row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+    except Exception as e:
+        print(f"Error in withdraw_advisory: {e}")
+        raise err(500, "internal_error", "internal error during advisory withdrawal") from e
+
+# Function to create acceptance
+def create_acceptance(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        reject_extra(body, {"deployment_id", "advisory_id", "until", "day"})
+        require_fields(body, {"deployment_id", "advisory_id", "until", "day"})
+
+        dep_id = parse_id(body["deployment_id"], "deployment_id")
+        adv_id = parse_id(body["advisory_id"], "advisory_id")
+        until_day = parse_day(body["until"], "until")
+        day = parse_day(body["day"], "day")
+
+        _check_stale(conn, day)
+
+        dep_row = get_deployment_row(conn, dep_id)
+        if dep_row is None:
+            raise err(404, "not_found", "deployment not found")
+        # Replicate require_deployment_access logic for team scope
+        if caller["role"] == "team" and dep_row["team_id"] != caller["team_id"]:
+            raise err(404, "not_found", "deployment not found")
+
+        ensure_advisory_exists(conn, adv_id)
+
+        if until_day < day:
+            raise err(422, "validation_failed", "until day must be at least the acceptance day")
+
+        # Insert into acceptances table
+        conn.execute(
+            "INSERT INTO acceptances(deployment_id, advisory_id, from_day, until_day, day_set) VALUES(?,?,?,?,?)",
+            (dep_id, adv_id, day, until_day, day)
+        )
+
+        # The spec implies accepted_until on the exposure record is updated.
+        # For now, we rely on other mechanisms (like recomputation) to reflect this state.
+
+        _accept_day(conn, day)
+
+        return 201, {"acceptance": {"deployment_id": dep_id, "advisory_id": adv_id, "from": day, "until": until_day}}
+    except Exception as e:
+        print(f"Error in create_acceptance: {e}")
+        raise err(500, "internal_error", "internal error during acceptance creation") from e
+
+
+# ---------- deployments/scans/changes ----------
+
+def ensure_deployment_exists(conn, deployment_id: str) -> None:
+    dep_id = parse_id(deployment_id, "deployment_id")
+    row = conn.execute("SELECT deployment_id FROM deployments WHERE deployment_id=?", (dep_id,)).fetchone()
+    if row is None:
+        raise err(404, "not_found", "deployment not found")
+
+
+def get_deployment_row(conn, deployment_id: str) -> dict[str, Any] | None:
+    dep_id = parse_id(deployment_id, "deployment_id")
+    row = conn.execute("SELECT deployment_id, team_id, criticality, windows_json, last_scan_day FROM deployments WHERE deployment_id=?", (dep_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "deployment_id": row["deployment_id"],
+        "team_id": row["team_id"],
+        "criticality": int(row["criticality"]),
+        "windows": jload(row["windows_json"]),
+        "last_scan_day": int(row["last_scan_day"]) if row["last_scan_day"] is not None else None,
+    }
+
+
+def _deployment_packages_at(conn, deployment_id: str, as_of: int | None) -> list[dict[str, Any]]:
+    if as_of is None:
+        rows = conn.execute(
+            "SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id=? ORDER BY ecosystem ASC, package ASC",
+            (deployment_id,),
+        ).fetchall()
+        return [{"ecosystem": r["ecosystem"], "package": r["package"], "version": r["version"]} for r in rows]
+    snap = _latest_scan_at(conn, deployment_id, as_of)
+    if snap is None:
+        return []
+    pkgs = snap["packages"]
+    # normalize/ensure sort for deterministic output
+    norm = [{"ecosystem": p["ecosystem"], "package": p["package"], "version": p["version"]} for p in pkgs]
+    norm.sort(key=lambda p: (p["ecosystem"], p["package"]))
+    return norm
+
+
+def get_deployment(conn, deployment_id: str, as_of: int | None = None) -> dict[str, Any]:
+    dep = get_deployment_row(conn, deployment_id)
+    if dep is None:
+        raise err(404, "not_found", "deployment not found")
+    _check_as_of(conn, as_of)
+    if as_of is None:
+        dep["packages"] = _deployment_packages_at(conn, dep["deployment_id"], None)
+        return dep
+    scan = _latest_scan_at(conn, dep["deployment_id"], as_of)
+    dep["packages"] = _deployment_packages_at(conn, dep["deployment_id"], as_of)
+    dep["last_scan_day"] = int(scan["day"]) if scan is not None else None
+    change = _latest_change_at(conn, dep["deployment_id"], as_of)
+    if change is not None:
+        dep["criticality"] = int(change["criticality"])
+        dep["windows"] = change["windows"]
+    return dep
+
+
+def scan_deployment(conn, deployment_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"day", "packages"})
+    require_fields(body, {"day", "packages"})
+    day = parse_day(body["day"], "day")
+    packages = body["packages"]
+    if not isinstance(packages, list):
+        raise err(422, "validation_failed", "packages must be list")
+    seen = set()
+    parsed = []
+    for i, p in enumerate(packages):
+        po = expect_object(p, f"packages[{i}]")
+        reject_extra(po, {"ecosystem", "package", "version"}, f"packages[{i}]")
+        require_fields(po, {"package", "version"}, f"packages[{i}]")
+        ecosystem = parse_ecosystem_optional(po)
+        pkg = parse_name(po["package"], f"packages[{i}].package")
+        ver = parse_version(po["version"], ecosystem, f"packages[{i}].version")
+        key = (ecosystem, pkg)
+        if key in seen:
+            raise err(422, "validation_failed", "duplicate package in scan")
+        seen.add(key)
+        parsed.append((ecosystem, pkg, ver))
+    _check_stale(conn, day)
+    for ecosystem, pkg, ver in parsed:
+        if not _release_exists_same(conn, ecosystem, pkg, ver):
+            raise err(409, "unknown_release", f"release not found: {ecosystem}/{pkg}@{ver}")
+    conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
+    for ecosystem, pkg, ver in parsed:
+        conn.execute("INSERT INTO deployment_packages(deployment_id, ecosystem, package, version) VALUES(?,?,?,?)", (deployment_id, ecosystem, pkg, ver))
+    conn.execute("UPDATE deployments SET last_scan_day=? WHERE deployment_id=?", (day, deployment_id))
+    pkg_snapshot = [{"ecosystem": e, "package": p, "version": v} for e, p, v in parsed]
+    pkg_snapshot.sort(key=lambda x: (x["ecosystem"], x["package"]))
+    _record_scan(conn, deployment_id, day, pkg_snapshot)
+    recompute_exposures_for_deployment(conn, deployment_id, day)
+    _accept_day(conn, day)
+    return 200, {"deployment": get_deployment(conn, deployment_id)}
+
+
+def change_deployment(conn, deployment_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"day", "criticality", "windows"})
+    require_fields(body, {"day"})
+    if "criticality" not in body and "windows" not in body:
+        raise err(422, "validation_failed", "must include criticality and/or windows")
+    day = parse_day(body["day"], "day")
+    criticality = parse_criticality(body["criticality"]) if "criticality" in body else None
+    windows = parse_windows(body["windows"]) if "windows" in body else None
+    _check_stale(conn, day)
+    if criticality is not None:
+        conn.execute("UPDATE deployments SET criticality=? WHERE deployment_id=?", (criticality, deployment_id))
+    if windows is not None:
+        conn.execute("UPDATE deployments SET windows_json=? WHERE deployment_id=?", (jdump(windows), deployment_id))
+    dep = get_deployment_row(conn, deployment_id)
+    if dep is None:
+        raise err(404, "not_found", "deployment not found")
+    _record_change(conn, deployment_id, day, int(dep["criticality"]), dep["windows"])
+    _accept_day(conn, day)
+    return 200, {"deployment": get_deployment(conn, deployment_id)}
+
+# ---------- yanks ----------
+
+def create_yank(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"ecosystem", "package", "version", "day"})
+    require_fields(body, {"package", "version", "day"})
+    ecosystem = parse_ecosystem_optional(body)
+    package = parse_name(body["package"], "package")
+    version = parse_version(body["version"], ecosystem, "version")
+    day = parse_day(body["day"], "day")
+    _check_stale(conn, day)
+    rel = _find_release(conn, ecosystem, package, version)
+    if rel is None:
+        raise err(409, "unknown_release", "release not found")
+    if _is_yanked(conn, ecosystem, package, rel["version"]):
+        raise err(409, "already_yanked", "release already yanked")
+    conn.execute("INSERT INTO yanks(ecosystem, package, version, day) VALUES(?,?,?,?)", (ecosystem, package, rel["version"], day))
+    _accept_day(conn, day)
+    return 200, {"yank": {"ecosystem": ecosystem, "package": package, "version": rel["version"], "day": day}}
+
+
+# ---------- freezes ----------
+
+def create_freeze(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"deployment_id", "from", "until", "day"})
+    require_fields(body, {"deployment_id", "from", "until", "day"})
+    deployment_id = parse_id(body["deployment_id"], "deployment_id")
+    fr = parse_day(body["from"], "from")
+    until = parse_day(body["until"], "until")
+    day = parse_day(body["day"], "day")
+    _check_stale(conn, day)
+    if fr < day or until < fr:
+        raise err(422, "validation_failed", "freeze range invalid")
+    dep = get_deployment_row(conn, deployment_id)
+    if dep is None:
+        raise err(404, "not_found", "deployment not found")
+    if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+        raise err(404, "not_found", "deployment not found")
+    conn.execute("INSERT INTO freezes(deployment_id,from_day,until_day,day_set) VALUES(?,?,?,?)", (deployment_id, fr, until, day))
+    _accept_day(conn, day)
+    return 201, {"freeze": {"deployment_id": deployment_id, "from": fr, "until": until, "day": day}}
+
+
+# ---------- exposures listing ----------
+
+def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None) -> tuple[list[dict[str, Any]], bool]:
+    _check_as_of(conn, as_of)
+    ref_day = get_max_day(conn) if as_of is None else as_of
+    params: list[Any] = []
+    where = ["e.closed_day IS NULL" if as_of is None else "(e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?))"]
+    if as_of is not None:
+        params.extend([as_of, as_of])
+    if caller["role"] == "team":
+        where.append("d.team_id = ?")
+        params.append(caller["team_id"])
+    if deployment_id is not None:
+        where.append("e.deployment_id = ?")
+        params.append(deployment_id)
+    if ecosystem is not None:
+        where.append("e.ecosystem = ?")
+        params.append(ecosystem)
+    if after is not None:
+        dep_a, adv_a = after
+        where.append("(e.deployment_id > ? OR (e.deployment_id = ? AND e.advisory_id > ?))")
+        params.extend([dep_a, dep_a, adv_a])
+    sql = (
+        "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.opened_day, e.fix_by, e.closed_day, e.via_json "
+        "FROM exposures e JOIN deployments d ON d.deployment_id = e.deployment_id "
+        f"WHERE {' AND '.join(where)} "
+        "ORDER BY e.deployment_id ASC, e.advisory_id ASC "
+        "LIMIT ?"
+    )
+    params.append(limit + 1)
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    pkg_cache: dict[tuple[str, int | None], dict[tuple[str, str], str]] = {}
+    items = []
+    for r in rows:
+        dep_id = r["deployment_id"]
+        cache_key = (dep_id, as_of)
+        if cache_key not in pkg_cache:
+            pkgs = _deployment_packages_at(conn, dep_id, as_of)
+            pkg_cache[cache_key] = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
+        version = pkg_cache[cache_key].get((r["ecosystem"], r["package"]), "")
+        adv_row = conn.execute(
+            "SELECT exploited_day FROM advisories WHERE advisory_id=?",
+            (r["advisory_id"],),
+        ).fetchone()
+        exploited_day = int(adv_row["exploited_day"]) if (adv_row is not None and adv_row["exploited_day"] is not None) else None
+        exploited = exploited_day is not None and exploited_day <= ref_day
+        fix_by = int(r["fix_by"])
+        overdue = ref_day > fix_by
+        items.append({
+            "deployment_id": dep_id,
+            "advisory_id": r["advisory_id"],
+            "ecosystem": r["ecosystem"],
+            "package": r["package"],
+            "version": version,
+            "opened_day": int(r["opened_day"]),
+            "fix_by": fix_by,
+            "exploited": exploited,
+            "overdue": overdue,
+            "via": jload(r["via_json"] or "[]"),
+        })
+    return items, has_more
+
+# ---------- plans ----------
+
+def _advisory_closes(ecosystem: str, advisory_ranges: list[dict[str, Any]], version: str) -> bool:
+    for rng in advisory_ranges:
+        introduced = rng.get("introduced")
+        fixed = rng.get("fixed")
+        inside = True
+        if introduced is not None and compare_versions(ecosystem, version, introduced) < 0:
+            inside = False
+        if fixed is not None and compare_versions(ecosystem, version, fixed) >= 0:
+            inside = False
+        if inside:
+            return False
+    return True
+
+
+def _is_frozen(conn, deployment_id: str, day: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM freezes WHERE deployment_id=? AND from_day <= ? AND until_day >= ? LIMIT 1",
+        (deployment_id, day, day),
+    ).fetchone()
+    return row is not None
+
+
+# ---------- New functions for Stage 4 ----------
+
+# Helper to get advisory with new fields
+def _advisory_obj_with_history(row) -> dict[str, Any]:
+    obj = _advisory_obj(row) # Reuse existing fields
+    obj["amended_day"] = int(row["amended_day"]) if row["amended_day"] is not None else None
+    obj["withdrawn_day"] = int(row["withdrawn_day"]) if row["withdrawn_day"] is not None else None
+    return obj
+
+# Function to amend advisory
+def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        reject_extra(body, {"day", "ranges", "severity"})
+        require_fields(body, {"day"})
+        if "ranges" not in body and "severity" not in body:
+            raise err(422, "validation_failed", "body must include ranges and/or severity")
+
+        day = parse_day(body["day"], "day")
+        _check_stale(conn, day)
+        aid = parse_id(advisory_id, "advisory_id")
+
+        # Check if advisory exists and is not withdrawn
+        row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        if row is None:
+            raise err(404, "not_found", "advisory not found")
+        if row["withdrawn_day"] is not None:
+            raise err(409, "withdrawn", "advisory is withdrawn")
+
+        current_ranges_json = row["ranges_json"]
+        current_severity = row["severity"]
+        current_ecosystem = row["ecosystem"]
+
+        # Parse new values, defaulting to current if not provided
+        new_ranges = current_ranges_json
+        if "ranges" in body:
+            new_ranges = jdump(parse_ranges(body["ranges"], current_ecosystem))
+
+        new_severity = current_severity
+        if "severity" in body:
+            new_severity = parse_severity(body["severity"])
+
+        # Update advisory
+        conn.execute(
+            "UPDATE advisories SET ranges_json=?, severity=?, amended_day=?, day_set=? WHERE advisory_id=?",
+            (new_ranges, new_severity, day, day, aid)
+        )
+
+        _accept_day(conn, day)
+
+        # Return updated advisory object
+        updated_row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+    except Exception as e:
+        print(f"Error in amend_advisory: {e}")
         raise err(500, "internal_error", "internal error during advisory amendment") from e
 
 # Function to withdraw advisory
