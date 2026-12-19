@@ -112,7 +112,7 @@ def test_late_scan_day_validation():
     # Fetch current max_day to ensure scan_day is not stale
     max_day_response = api_call("GET", "/meta/max_day", expected_status=200)
     current_max_day = int(max_day_response["value"])
-    scan_day = current_max_day # Use current_max_day for the scan
+    scan_day = max(1, current_max_day + 1) # Use current_max_day for the scan, ensuring it's not stale
 
     api_call("POST", "/deployments/d1/scans", json_data={
         "day": scan_day,
