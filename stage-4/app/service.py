@@ -1367,7 +1367,8 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     for r in open_rows:
         fix_by = int(r["fix_by"])
         exploited_day = int(r["exploited_day"]) if r["exploited_day"] is not None else None
-        is_overdue = max_day > fix_by
+        accepted_until = stage4_engine.acceptance_covering(conn, r["deployment_id"], r["advisory_id"], max_day, known=known)
+        is_overdue = (max_day > fix_by) and accepted_until is None
         if is_overdue:
             overdue += 1
         if exploited_day is not None and exploited_day <= max_day:
@@ -1384,7 +1385,10 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
                     dep = get_deployment_row(conn, dep_id)
                     crit_cache[dep_id] = int(dep["criticality"]) if dep else 0
             criticality = crit_cache[dep_id]
-        risk += compute_weight(criticality, int(r["severity"]), exploited_day, max_day, fix_by)
+        w = compute_weight(criticality, int(r["severity"]), exploited_day, max_day, fix_by)
+        if accepted_until is not None:
+            w = 0
+        risk += w
     return {
         "day": max_day,
         "open_exposures": open_exposures,
