@@ -1027,7 +1027,9 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         ).fetchone()
         exploited_day = int(adv_row["exploited_day"]) if (adv_row is not None and adv_row["exploited_day"] is not None) else None
         exploited = exploited_day is not None and exploited_day <= ref_day
-        fix_by = int(r["fix_by"])
+        adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
+        sev_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+        fix_by = fix_by_for(int(r["opened_day"]), sev_now)
         accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
         overdue = (ref_day > fix_by) and accepted_until is None
         items.append({
@@ -1365,9 +1367,13 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     risk = 0
     crit_cache: dict[str, int] = {}
     for r in open_rows:
-        fix_by = int(r["fix_by"])
         exploited_day = int(r["exploited_day"]) if r["exploited_day"] is not None else None
         accepted_until = stage4_engine.acceptance_covering(conn, r["deployment_id"], r["advisory_id"], max_day, known=known)
+        severity_now = int(r["severity"])
+        fix_by = fix_by_for(int(r["opened_day"]) if "opened_day" in r.keys() else max_day, severity_now)
+        # fallback: if opened_day not selected in this query, use stored fix_by
+        if "opened_day" not in r.keys():
+            fix_by = int(r["fix_by"])
         is_overdue = (max_day > fix_by) and accepted_until is None
         if is_overdue:
             overdue += 1
@@ -1385,7 +1391,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
                     dep = get_deployment_row(conn, dep_id)
                     crit_cache[dep_id] = int(dep["criticality"]) if dep else 0
             criticality = crit_cache[dep_id]
-        w = compute_weight(criticality, int(r["severity"]), exploited_day, max_day, fix_by)
+        w = compute_weight(criticality, severity_now, exploited_day, max_day, fix_by)
         if accepted_until is not None:
             w = 0
         risk += w
