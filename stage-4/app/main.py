@@ -318,48 +318,6 @@ def get_advisory(advisory_id: str, authorization: str | None = Header(default=No
     return JSONResponse(status_code=200, content={"advisory": adv})
 
 
-# New routes for amendments, withdrawals, and acceptances
-
-# POST /advisories/{advisory_id}/amendments
-@app.post("/advisories/{advisory_id}/amendments")
-async def post_advisory_amendments(advisory_id: str, request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
-    caller = get_caller(get_bearer(authorization))
-    require_role(caller, {"feed"}) # Spec says 'feed' service
-    key = require_idempotency_key(idempotency_key)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        # ensure_advisory_exists is called inside amend_advisory
-        return service.amend_advisory(conn, advisory_id, obj)
-    return handle_idempotent(request.url.path, obj, caller, key, compute)
-
-# POST /advisories/{advisory_id}/withdrawal
-@app.post("/advisories/{advisory_id}/withdrawal")
-async def post_advisory_withdrawal(advisory_id: str, request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
-    caller = get_caller(get_bearer(authorization))
-    require_role(caller, {"feed"}) # Spec says 'feed' service
-    key = require_idempotency_key(idempotency_key)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        # ensure_advisory_exists is called inside withdraw_advisory
-        return service.withdraw_advisory(conn, advisory_id, obj)
-    return handle_idempotent(request.url.path, obj, caller, key, compute)
-
-# POST /acceptances
-@app.post("/acceptances")
-async def post_acceptances(request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
-    caller = get_caller(get_bearer(authorization))
-    require_role(caller, {"team", "ops"}) # Spec says 'team (own deployments), ops'
-    key = require_idempotency_key(idempotency_key)
-    body = await parse_json_body(request)
-    obj = expect_object(body)
-    def compute(conn):
-        # ensure_deployment_exists and require_deployment_access logic are handled within create_acceptance
-        return service.create_acceptance(conn, caller, obj)
-    return handle_idempotent(request.url.path, obj, caller, key, compute)
-
-
 @app.post("/deployments/{deployment_id}/scans")
 async def post_scan(deployment_id: str, request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
