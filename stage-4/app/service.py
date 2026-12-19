@@ -1,7 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 from typing import Any
 
-from .db import get_as_of_floor, get_max_day, jdump, jload, set_as_of_floor, set_max_day
+from .db import get_as_of_floor, get_import_floor_day, get_max_day, jdump, jload, set_as_of_floor, set_import_floor_day, set_max_day
 from .exposure import (
     compute_weight,
     fix_by_for,
@@ -35,6 +35,7 @@ from .validation import (
     version_in_range,
 )
 from .versioning import compare_versions
+from . import stage4_engine
 
 
 def _check_stale(conn, day: int) -> None:
@@ -42,8 +43,24 @@ def _check_stale(conn, day: int) -> None:
         raise err(409, "stale_time", "day is stale")
 
 
+def _check_scan_stale(conn, day: int) -> None:
+    stage4_engine.check_scan_stale(conn, day)
+
+
 def _accept_day(conn, day: int) -> None:
     set_max_day(conn, day)
+
+
+def _record_event(conn, day: int, kind: str, path: str, payload: dict[str, Any]) -> int:
+    return stage4_engine.record_event(conn, day, kind, path, payload)
+
+
+def _has_open_exposure(conn, deployment_id: str, advisory_id: str) -> bool:
+    row = conn.execute(
+        "SELECT id FROM exposures WHERE deployment_id=? AND advisory_id=? AND closed_day IS NULL",
+        (deployment_id, advisory_id),
+    ).fetchone()
+    return row is not None
 
 
 def _check_as_of(conn, as_of: int | None) -> int | None:
@@ -202,10 +219,11 @@ def export_state(conn) -> dict[str, Any]:
     for r in rows("SELECT ecosystem, package, version, day, requires_json FROM releases ORDER BY ecosystem, package, version"):
         releases.append({"ecosystem": r["ecosystem"], "package": r["package"], "version": r["version"], "day": r["day"], "requires": jload(r.get("requires_json") or "[]")})
     advisories = []
-    for a in rows("SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories ORDER BY advisory_id"):
+    for a in rows("SELECT * FROM advisories ORDER BY advisory_id"):
         advisories.append({
             "advisory_id": a["advisory_id"], "ecosystem": a["ecosystem"], "package": a["package"], "ranges": jload(a["ranges_json"]),
             "severity": a["severity"], "likelihood": a["likelihood"], "published_day": a["published_day"], "exploited_day": a["exploited_day"],
+            "amended_day": a.get("amended_day"), "withdrawn_day": a.get("withdrawn_day"),
         })
     plans = []
     for p in rows("SELECT day, slots, upgrades_json FROM plans ORDER BY day"):
@@ -215,6 +233,10 @@ def export_state(conn) -> dict[str, Any]:
         exposures.append({"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"], "ecosystem": e["ecosystem"], "package": e["package"], "opened_day": e["opened_day"], "fix_by": e["fix_by"], "closed_day": e["closed_day"], "via": jload(e.get("via_json") or "[]")})
     yanks = rows("SELECT ecosystem, package, version, day FROM yanks ORDER BY ecosystem, package, version")
     freezes = rows("SELECT deployment_id, from_day as \"from\", until_day as \"until\", day_set as day FROM freezes ORDER BY id")
+    request_events = rows("SELECT seq, day, kind, path, payload_json FROM request_events ORDER BY seq")
+    for ev in request_events:
+        ev["payload"] = jload(ev.pop("payload_json"))
+    acceptances = rows("SELECT id, deployment_id, advisory_id, from_day as \"from\", until_day as \"until\", day_set, acceptance_seq FROM acceptances ORDER BY id")
     deployment_scans = []
     for srow in rows("SELECT deployment_id, day, packages_json FROM deployment_scans ORDER BY id"):
         deployment_scans.append({"deployment_id": srow["deployment_id"], "day": srow["day"], "packages": jload(srow["packages_json"])})
@@ -227,10 +249,11 @@ def export_state(conn) -> dict[str, Any]:
     token_history = [r["token"] for r in rows("SELECT token FROM token_history ORDER BY token")]
     active_tokens = rows("SELECT token, role, team_id, caller_scope, active FROM tokens ORDER BY caller_scope")
     return {
-        "format": "exposure-stage3",
-        "version": 3,
+        "format": "exposure-stage4",
+        "version": 4,
         "max_day": get_max_day(conn),
         "as_of_floor": get_as_of_floor(conn),
+        "import_floor_day": get_import_floor_day(conn),
         "teams": team_tokens,
         "feed_token": feed["token"] if feed else None,
         "scanner_token": scanner["token"] if scanner else None,
@@ -244,6 +267,8 @@ def export_state(conn) -> dict[str, Any]:
         "freezes": freezes,
         "deployment_scans": deployment_scans,
         "deployment_changes": deployment_changes,
+        "request_events": request_events,
+        "acceptances": acceptances,
         "idempotency": idempo,
         "token_history": token_history,
         "active_tokens": active_tokens,
@@ -269,6 +294,8 @@ def import_state(conn, body: dict[str, Any]) -> None:
         mode = "stage2"
     elif fmt == "exposure-stage3" and ver == 3:
         mode = "stage3"
+    elif fmt == "exposure-stage4" and ver == 4:
+        mode = "stage4"
     else:
         raise err(422, "validation_failed", "unsupported import format")
 
@@ -279,20 +306,31 @@ def import_state(conn, body: dict[str, Any]) -> None:
     if mode == "stage3":
         required = required | {"as_of_floor"}
         optional = {"deployment_scans", "deployment_changes"}
+    if mode == "stage4":
+        required = required | {"as_of_floor", "import_floor_day"}
+        optional = {"deployment_scans", "deployment_changes", "request_events", "acceptances"}
     reject_extra(body, required | optional)
     require_fields(body, required)
     if not is_int(body["max_day"]) or body["max_day"] < 0:
         raise err(422, "validation_failed", "max_day invalid")
     as_of_floor = 0
-    if mode == "stage3":
+    import_floor_day = 0
+    if mode in ("stage3", "stage4"):
         if not is_int(body["as_of_floor"]) or body["as_of_floor"] < 0:
             raise err(422, "validation_failed", "as_of_floor invalid")
         as_of_floor = int(body["as_of_floor"])
     else:
         as_of_floor = int(body["max_day"])
+    if mode == "stage4":
+        if not is_int(body["import_floor_day"]) or body["import_floor_day"] < 0:
+            raise err(422, "validation_failed", "import_floor_day invalid")
+        import_floor_day = int(body["import_floor_day"])
+    elif mode == "stage3":
+        import_floor_day = int(body["max_day"])
+        as_of_floor = max(as_of_floor, import_floor_day)
     list_keys = ["teams","deployments","releases","advisories","plans","exposures","idempotency","token_history","active_tokens"] + ([] if mode == "stage1" else ["yanks","freezes"])
-    if mode == "stage3":
-        for k in ["deployment_scans", "deployment_changes"]:
+    if mode in ("stage3", "stage4"):
+        for k in ["deployment_scans", "deployment_changes", "request_events", "acceptances"]:
             if k in body and not isinstance(body[k], list):
                 raise err(422, "validation_failed", f"{k} must be list")
     for k in list_keys:
@@ -302,10 +340,11 @@ def import_state(conn, body: dict[str, Any]) -> None:
         if not is_str(body[k]) or not body[k]:
             raise err(422, "validation_failed", f"{k} invalid")
 
-    for table in ["idempotency", "exposures", "plans", "advisories", "releases", "deployment_packages", "deployments", "tokens", "token_history", "teams", "meta", "yanks", "freezes", "deployment_scans", "deployment_changes"]:
+    for table in ["idempotency", "exposures", "plans", "advisories", "releases", "deployment_packages", "deployments", "tokens", "token_history", "teams", "meta", "yanks", "freezes", "deployment_scans", "deployment_changes", "request_events", "acceptances"]:
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO meta(key,value) VALUES('max_day',?)", (str(body["max_day"]),))
     conn.execute("INSERT INTO meta(key,value) VALUES('as_of_floor',?)", (str(as_of_floor),))
+    conn.execute("INSERT INTO meta(key,value) VALUES('import_floor_day',?)", (str(import_floor_day),))
 
     team_ids = set()
     for t in body["teams"]:
@@ -422,10 +461,24 @@ def import_state(conn, body: dict[str, Any]) -> None:
             reject_extra(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             require_fields(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             eco = "plain"
-        else:
+            amended_day = None
+            withdrawn_day = None
+        elif mode in ("stage2", "stage3"):
             reject_extra(ao, {"advisory_id","ecosystem","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             require_fields(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
             eco = parse_ecosystem_optional(ao)
+            amended_day = None
+            withdrawn_day = None
+        else:
+            reject_extra(ao, {"advisory_id","ecosystem","package","ranges","severity","likelihood","published_day","exploited_day","amended_day","withdrawn_day"}, "advisory")
+            require_fields(ao, {"advisory_id","package","ranges","severity","likelihood","published_day","exploited_day"}, "advisory")
+            eco = parse_ecosystem_optional(ao)
+            amended_day = ao.get("amended_day")
+            withdrawn_day = ao.get("withdrawn_day")
+            if amended_day is not None:
+                amended_day = parse_day(amended_day, "amended_day")
+            if withdrawn_day is not None:
+                withdrawn_day = parse_day(withdrawn_day, "withdrawn_day")
         aid = parse_id(ao["advisory_id"], "advisory_id")
         pkg = parse_name(ao["package"], "package")
         ranges = parse_ranges(ao["ranges"], eco)
@@ -435,8 +488,8 @@ def import_state(conn, body: dict[str, Any]) -> None:
         exd = ao["exploited_day"]
         if exd is not None:
             exd = parse_day(exd, "exploited_day")
-        conn.execute("INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day) VALUES(?,?,?,?,?,?,?,?)",
-                     (aid, eco, pkg, jdump(ranges), sev, like, pub, exd))
+        conn.execute("INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day,amended_day,withdrawn_day) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (aid, eco, pkg, jdump(ranges), sev, like, pub, exd, amended_day, withdrawn_day))
 
     for p in body["plans"]:
         po = expect_object(p, "plan")
@@ -580,6 +633,29 @@ def import_state(conn, body: dict[str, Any]) -> None:
                 pkgs = [dict(r) for r in conn.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id=? ORDER BY ecosystem ASC, package ASC", (dep_id,)).fetchall()]
                 _record_scan(conn, dep_id, int(lsd), pkgs)
 
+    for ev in body.get("request_events", []):
+        eo = expect_object(ev, "request_events[]")
+        reject_extra(eo, {"seq", "day", "kind", "path", "payload"}, "request_events[]")
+        require_fields(eo, {"seq", "day", "kind", "path", "payload"}, "request_events[]")
+        seq = parse_day(eo["seq"], "request_events.seq")
+        ev_day = parse_day(eo["day"], "request_events.day")
+        kind = parse_nonempty_str(eo["kind"], "request_events.kind")
+        path = parse_nonempty_str(eo["path"], "request_events.path")
+        payload = expect_object(eo["payload"], "request_events.payload")
+        conn.execute("INSERT INTO request_events(seq,day,kind,path,payload_json) VALUES(?,?,?,?,?)", (seq, ev_day, kind, path, jdump(payload)))
+
+    for ac in body.get("acceptances", []):
+        ao = expect_object(ac, "acceptances[]")
+        reject_extra(ao, {"id", "deployment_id", "advisory_id", "from", "until", "day_set", "acceptance_seq"}, "acceptances[]")
+        require_fields(ao, {"deployment_id", "advisory_id", "from", "until", "day_set", "acceptance_seq"}, "acceptances[]")
+        dep_id = parse_id(ao["deployment_id"], "acceptance.deployment_id")
+        adv_id = parse_id(ao["advisory_id"], "acceptance.advisory_id")
+        fr = parse_day(ao["from"], "acceptance.from")
+        until = parse_day(ao["until"], "acceptance.until")
+        day_set = parse_day(ao["day_set"], "acceptance.day_set")
+        aseq = parse_day(ao["acceptance_seq"], "acceptance.acceptance_seq")
+        conn.execute("INSERT INTO acceptances(deployment_id,advisory_id,from_day,until_day,day_set,acceptance_seq) VALUES(?,?,?,?,?,?)", (dep_id, adv_id, fr, until, day_set, aseq))
+
     for r in body["idempotency"]:
         ro = expect_object(r, "idempotency")
         reject_extra(ro, {"caller_scope","idem_key","path","body_hash","status","response"}, "idempotency")
@@ -653,7 +729,8 @@ def create_release(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     _check_stale(conn, day)
     if _release_exists_same(conn, ecosystem, package, version):
         raise err(409, "already_released", "release already exists")
-    conn.execute("INSERT INTO releases(ecosystem, package, version, day, requires_json) VALUES(?,?,?,?,?)", (ecosystem, package, version, day, jdump(requires)))
+    seq = _record_event(conn, day, "release", "/releases", {"ecosystem": ecosystem, "package": package, "version": version, "day": day, "requires": requires})
+    conn.execute("INSERT INTO releases(ecosystem, package, version, day, requires_json, acceptance_seq) VALUES(?,?,?,?,?,?)", (ecosystem, package, version, day, jdump(requires), seq))
     _accept_day(conn, day)
     return 201, {"release": {"ecosystem": ecosystem, "package": package, "version": version, "day": day, "requires": requires}}
 
@@ -668,16 +745,7 @@ def ensure_advisory_exists(conn, advisory_id: str) -> None:
 
 
 def _advisory_obj(row) -> dict[str, Any]:
-    return {
-        "advisory_id": row["advisory_id"],
-        "ecosystem": row["ecosystem"],
-        "package": row["package"],
-        "ranges": jload(row["ranges_json"]),
-        "severity": int(row["severity"]),
-        "likelihood": int(row["likelihood"]),
-        "published_day": int(row["published_day"]),
-        "exploited_day": int(row["exploited_day"]) if row["exploited_day"] is not None else None,
-    }
+    return stage4_engine.advisory_obj(row)
 
 
 def create_advisory(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -695,7 +763,7 @@ def create_advisory(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     if exists:
         raise err(409, "already_exists", "advisory already exists")
     conn.execute(
-        "INSERT INTO advisories(advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day) VALUES(?,?,?,?,?,?,?,NULL)",
+        "INSERT INTO advisories(advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day) VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)",
         (advisory_id, ecosystem, package, jdump(ranges), severity, likelihood, day),
     )
     advisory = {
@@ -707,43 +775,33 @@ def create_advisory(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "likelihood": likelihood,
         "published_day": day,
         "exploited_day": None,
+        "amended_day": None,
+        "withdrawn_day": None,
     }
     open_exposures_for_new_advisory(conn, advisory, day)
+    stage4_engine.record_event(conn, day, "advisory", "/advisories", {"advisory_id": advisory_id, "ecosystem": ecosystem, "package": package, "ranges": ranges, "severity": severity, "likelihood": likelihood, "day": day})
     _accept_day(conn, day)
     return 201, {"advisory": advisory}
 
 
 def mark_exploited(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    reject_extra(body, {"day"})
-    require_fields(body, {"day"})
-    day = parse_day(body["day"], "day")
-    _check_stale(conn, day)
-    row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
-        (advisory_id,),
-    ).fetchone()
-    if row is None:
-        raise err(404, "not_found", "advisory not found")
-    if row["exploited_day"] is not None:
-        raise err(409, "already_exploited", "advisory already exploited")
-    conn.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=?", (day, advisory_id))
-    row2 = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
-        (advisory_id,),
-    ).fetchone()
-    _accept_day(conn, day)
-    return 200, {"advisory": _advisory_obj(row2)}
+    return stage4_engine.mark_exploited(conn, advisory_id, body)
 
 
 def get_advisory(conn, advisory_id: str) -> dict[str, Any]:
     aid = parse_id(advisory_id, "advisory_id")
-    row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
-        (aid,),
-    ).fetchone()
+    row = conn.execute("SELECT * FROM advisories WHERE advisory_id=?", (aid,)).fetchone()
     if row is None:
         raise err(404, "not_found", "advisory not found")
     return _advisory_obj(row)
+
+
+def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    return stage4_engine.amend_advisory(conn, advisory_id, body)
+
+
+def withdraw_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    return stage4_engine.withdraw_advisory(conn, advisory_id, body)
 
 
 # ---------- deployments/scans/changes ----------
@@ -825,18 +883,28 @@ def scan_deployment(conn, deployment_id: str, body: dict[str, Any]) -> tuple[int
             raise err(422, "validation_failed", "duplicate package in scan")
         seen.add(key)
         parsed.append((ecosystem, pkg, ver))
-    _check_stale(conn, day)
+    _check_scan_stale(conn, day)
     for ecosystem, pkg, ver in parsed:
         if not _release_exists_same(conn, ecosystem, pkg, ver):
             raise err(409, "unknown_release", f"release not found: {ecosystem}/{pkg}@{ver}")
-    conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
-    for ecosystem, pkg, ver in parsed:
-        conn.execute("INSERT INTO deployment_packages(deployment_id, ecosystem, package, version) VALUES(?,?,?,?)", (deployment_id, ecosystem, pkg, ver))
-    conn.execute("UPDATE deployments SET last_scan_day=? WHERE deployment_id=?", (day, deployment_id))
+
     pkg_snapshot = [{"ecosystem": e, "package": p, "version": v} for e, p, v in parsed]
     pkg_snapshot.sort(key=lambda x: (x["ecosystem"], x["package"]))
     _record_scan(conn, deployment_id, day, pkg_snapshot)
-    recompute_exposures_for_deployment(conn, deployment_id, day)
+
+    row = conn.execute("SELECT last_scan_day FROM deployments WHERE deployment_id=?", (deployment_id,)).fetchone()
+    cur_last = int(row["last_scan_day"]) if row is not None and row["last_scan_day"] is not None else None
+    if cur_last is None or day >= cur_last:
+        conn.execute("DELETE FROM deployment_packages WHERE deployment_id=?", (deployment_id,))
+        for ecosystem, pkg, ver in parsed:
+            conn.execute("INSERT INTO deployment_packages(deployment_id, ecosystem, package, version) VALUES(?,?,?,?)", (deployment_id, ecosystem, pkg, ver))
+        conn.execute("UPDATE deployments SET last_scan_day=? WHERE deployment_id=?", (day, deployment_id))
+        recompute_exposures_for_deployment(conn, deployment_id, day)
+    else:
+        # late scan: keep current packages but refresh current-view exposures
+        recompute_exposures_for_deployment(conn, deployment_id, get_max_day(conn))
+
+    stage4_engine.record_event(conn, day, "scan", f"/deployments/{deployment_id}/scans", {"deployment_id": deployment_id, "day": day, "packages": pkg_snapshot})
     _accept_day(conn, day)
     return 200, {"deployment": get_deployment(conn, deployment_id)}
 
@@ -858,6 +926,7 @@ def change_deployment(conn, deployment_id: str, body: dict[str, Any]) -> tuple[i
     if dep is None:
         raise err(404, "not_found", "deployment not found")
     _record_change(conn, deployment_id, day, int(dep["criticality"]), dep["windows"])
+    _record_event(conn, day, "change", f"/deployments/{deployment_id}/changes", {"deployment_id": deployment_id, "day": day, **({k: v for k, v in body.items() if k != "day"})})
     _accept_day(conn, day)
     return 200, {"deployment": get_deployment(conn, deployment_id)}
 
@@ -876,7 +945,8 @@ def create_yank(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raise err(409, "unknown_release", "release not found")
     if _is_yanked(conn, ecosystem, package, rel["version"]):
         raise err(409, "already_yanked", "release already yanked")
-    conn.execute("INSERT INTO yanks(ecosystem, package, version, day) VALUES(?,?,?,?)", (ecosystem, package, rel["version"], day))
+    seq = _record_event(conn, day, "yank", "/yanks", {"ecosystem": ecosystem, "package": package, "version": rel["version"], "day": day})
+    conn.execute("INSERT INTO yanks(ecosystem, package, version, day, acceptance_seq) VALUES(?,?,?,?,?)", (ecosystem, package, rel["version"], day, seq))
     _accept_day(conn, day)
     return 200, {"yank": {"ecosystem": ecosystem, "package": package, "version": rel["version"], "day": day}}
 
@@ -898,15 +968,21 @@ def create_freeze(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[i
         raise err(404, "not_found", "deployment not found")
     if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
         raise err(404, "not_found", "deployment not found")
-    conn.execute("INSERT INTO freezes(deployment_id, from_day, until_day, day_set) VALUES(?,?,?,?)", (deployment_id, fr, until, day))
+    seq = _record_event(conn, day, "freeze", "/freezes", {"deployment_id": deployment_id, "from": fr, "until": until, "day": day})
+    conn.execute("INSERT INTO freezes(deployment_id, from_day, until_day, day_set, acceptance_seq) VALUES(?,?,?,?,?)", (deployment_id, fr, until, day, seq))
     _accept_day(conn, day)
     return 201, {"freeze": {"deployment_id": deployment_id, "from": fr, "until": until, "day": day}}
 
 
+def create_acceptance(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    return stage4_engine.create_acceptance(conn, caller, body, _has_open_exposure)
+
+
 # ---------- exposures listing ----------
 
-def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None) -> tuple[list[dict[str, Any]], bool]:
+def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None, known: int | None = None) -> tuple[list[dict[str, Any]], bool]:
     _check_as_of(conn, as_of)
+    as_of, known = stage4_engine.check_as_of_known(conn, as_of, known)
     ref_day = get_max_day(conn) if as_of is None else as_of
     params: list[Any] = []
     where = ["e.closed_day IS NULL" if as_of is None else "(e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?))"]
@@ -952,7 +1028,8 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited_day = int(adv_row["exploited_day"]) if (adv_row is not None and adv_row["exploited_day"] is not None) else None
         exploited = exploited_day is not None and exploited_day <= ref_day
         fix_by = int(r["fix_by"])
-        overdue = ref_day > fix_by
+        accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
+        overdue = (ref_day > fix_by) and accepted_until is None
         items.append({
             "deployment_id": dep_id,
             "advisory_id": r["advisory_id"],
@@ -963,6 +1040,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
             "fix_by": fix_by,
             "exploited": exploited,
             "overdue": overdue,
+            "accepted_until": accepted_until,
             "via": jload(r["via_json"] or "[]"),
         })
     return items, has_more
@@ -1174,6 +1252,8 @@ def create_plan(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             (dep_id,),
         ).fetchall()
         for ex in exp_rows:
+            if stage4_engine.acceptance_covering(conn, dep_id, ex["advisory_id"], day) is not None:
+                continue
             eco, pkg = ex["ecosystem"], ex["package"]
             key = (eco, pkg)
             if key not in running:
@@ -1231,6 +1311,7 @@ def create_plan(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             continue
         upgrades = candidate_plan
 
+    _record_event(conn, day, "plan", "/plans", {"day": day, "slots": slots})
     conn.execute("INSERT INTO plans(day, slots, upgrades_json) VALUES(?,?,?)", (day, slots, jdump(upgrades)))
     _accept_day(conn, day)
     return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
@@ -1258,8 +1339,9 @@ class _CmpKey:
 
 # ---------- summary ----------
 
-def get_summary(conn, as_of: int | None = None) -> dict[str, Any]:
+def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dict[str, Any]:
     _check_as_of(conn, as_of)
+    as_of, known = stage4_engine.check_as_of_known(conn, as_of, known)
     max_day = get_max_day(conn) if as_of is None else as_of
     if as_of is None:
         open_rows = conn.execute(

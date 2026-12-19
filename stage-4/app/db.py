@@ -94,7 +94,9 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             severity INTEGER NOT NULL,
             likelihood INTEGER NOT NULL,
             published_day INTEGER NOT NULL,
-            exploited_day INTEGER
+            exploited_day INTEGER,
+            amended_day INTEGER,
+            withdrawn_day INTEGER
         );
         CREATE TABLE IF NOT EXISTS plans (
             day INTEGER PRIMARY KEY,
@@ -148,6 +150,22 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             criticality INTEGER NOT NULL,
             windows_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS acceptances (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            deployment_id TEXT NOT NULL,
+            advisory_id TEXT NOT NULL,
+            from_day INTEGER NOT NULL,
+            until_day INTEGER NOT NULL,
+            day_set INTEGER NOT NULL,
+            acceptance_seq INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS request_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            day INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            path TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_releases_pkg ON releases(ecosystem, package);
         CREATE INDEX IF NOT EXISTS idx_advisories_pkg ON advisories(ecosystem, package);
         CREATE INDEX IF NOT EXISTS idx_exposures_dep_adv_closed ON exposures(deployment_id, advisory_id, closed_day);
@@ -158,6 +176,8 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_yanks_pkg ON yanks(ecosystem, package);
         CREATE INDEX IF NOT EXISTS idx_dep_scans_dep_day ON deployment_scans(deployment_id, day, id);
         CREATE INDEX IF NOT EXISTS idx_dep_changes_dep_day ON deployment_changes(deployment_id, day, id);
+        CREATE INDEX IF NOT EXISTS idx_acceptances_dep_adv ON acceptances(deployment_id, advisory_id, from_day, until_day);
+        CREATE INDEX IF NOT EXISTS idx_request_events_day_seq ON request_events(day, seq);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_exposures_open_unique
             ON exposures(deployment_id, advisory_id) WHERE closed_day IS NULL;
         """
@@ -205,6 +225,15 @@ def init_db() -> None:
         # stage-2 -> stage-3 migrations
         _ensure_column(conn, "releases", "requires_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "exposures", "via_json", "TEXT NOT NULL DEFAULT '[]'")
+        # stage-3 -> stage-4 migrations
+        _ensure_column(conn, "advisories", "amended_day", "INTEGER")
+        _ensure_column(conn, "advisories", "withdrawn_day", "INTEGER")
+        _ensure_column(conn, "advisories", "created_seq", "INTEGER")
+        _ensure_column(conn, "deployment_scans", "acceptance_seq", "INTEGER")
+        _ensure_column(conn, "deployment_changes", "acceptance_seq", "INTEGER")
+        _ensure_column(conn, "releases", "acceptance_seq", "INTEGER")
+        _ensure_column(conn, "yanks", "acceptance_seq", "INTEGER")
+        _ensure_column(conn, "freezes", "acceptance_seq", "INTEGER")
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
@@ -213,6 +242,9 @@ def init_db() -> None:
             floor = conn.execute("SELECT value FROM meta WHERE key='as_of_floor'").fetchone()
             if floor is None:
                 conn.execute("INSERT INTO meta(key, value) VALUES('as_of_floor', '0')")
+            import_floor = conn.execute("SELECT value FROM meta WHERE key='import_floor_day'").fetchone()
+            if import_floor is None:
+                conn.execute("INSERT INTO meta(key, value) VALUES('import_floor_day', '0')")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -255,6 +287,24 @@ def set_as_of_floor(conn: sqlite3.Connection, day: int) -> None:
     cur = get_as_of_floor(conn)
     if day > cur:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('as_of_floor', ?)", (str(day),))
+
+
+def get_import_floor_day(conn: sqlite3.Connection | None = None) -> int:
+    if conn is not None:
+        row = conn.execute("SELECT value FROM meta WHERE key='import_floor_day'").fetchone()
+        return int(row["value"]) if row else 0
+    c = _connect()
+    try:
+        row = c.execute("SELECT value FROM meta WHERE key='import_floor_day'").fetchone()
+        return int(row["value"]) if row else 0
+    finally:
+        c.close()
+
+
+def set_import_floor_day(conn: sqlite3.Connection, day: int) -> None:
+    cur = get_import_floor_day(conn)
+    if day > cur:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('import_floor_day', ?)", (str(day),))
 
 
 def jdump(obj: Any) -> str:

@@ -9,7 +9,7 @@ from . import service
 from .auth import get_caller, require_deployment_access, require_role
 from .db import init_db, tx
 from .idempotency import check_idempotency, store_idempotency
-from .validation import ApiError, err, error_response, expect_object, parse_after, parse_as_of, parse_ecosystem_value, parse_limit
+from .validation import ApiError, err, error_response, expect_object, parse_after, parse_as_of, parse_ecosystem_value, parse_known, parse_limit
 
 app = FastAPI()
 
@@ -309,6 +309,48 @@ async def post_advisory_exploited(advisory_id: str, request: Request, authorizat
     return handle_idempotent(request.url.path, obj, caller, key, compute)
 
 
+@app.post("/advisories/{advisory_id}/amendments")
+async def post_advisory_amendments(advisory_id: str, request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
+    caller = get_caller(get_bearer(authorization))
+    require_role(caller, {"feed"})
+    key = require_idempotency_key(idempotency_key)
+    with tx(immediate=False) as conn:
+        service.ensure_advisory_exists(conn, advisory_id)
+    body = await parse_json_body(request)
+    obj = expect_object(body)
+    def compute(conn):
+        service.ensure_advisory_exists(conn, advisory_id)
+        return service.amend_advisory(conn, advisory_id, obj)
+    return handle_idempotent(request.url.path, obj, caller, key, compute)
+
+
+@app.post("/advisories/{advisory_id}/withdrawal")
+async def post_advisory_withdrawal(advisory_id: str, request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
+    caller = get_caller(get_bearer(authorization))
+    require_role(caller, {"feed"})
+    key = require_idempotency_key(idempotency_key)
+    with tx(immediate=False) as conn:
+        service.ensure_advisory_exists(conn, advisory_id)
+    body = await parse_json_body(request)
+    obj = expect_object(body)
+    def compute(conn):
+        service.ensure_advisory_exists(conn, advisory_id)
+        return service.withdraw_advisory(conn, advisory_id, obj)
+    return handle_idempotent(request.url.path, obj, caller, key, compute)
+
+
+@app.post("/acceptances")
+async def post_acceptances(request: Request, authorization: str | None = Header(default=None), idempotency_key: str | None = Header(default=None)) -> JSONResponse:
+    caller = get_caller(get_bearer(authorization))
+    require_role(caller, {"team", "ops"})
+    key = require_idempotency_key(idempotency_key)
+    body = await parse_json_body(request)
+    obj = expect_object(body)
+    def compute(conn):
+        return service.create_acceptance(conn, caller, obj)
+    return handle_idempotent(request.url.path, obj, caller, key, compute)
+
+
 @app.get("/advisories/{advisory_id}")
 def get_advisory(advisory_id: str, authorization: str | None = Header(default=None)) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
@@ -420,10 +462,11 @@ async def post_plans(request: Request, authorization: str | None = Header(defaul
 
 
 @app.get("/summary")
-def get_summary(authorization: str | None = Header(default=None), as_of: str | None = Query(default=None)) -> JSONResponse:
+def get_summary(authorization: str | None = Header(default=None), as_of: str | None = Query(default=None), known: str | None = Query(default=None)) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
     require_role(caller, {"ops"})
     asof = parse_as_of(as_of)
+    known_day = parse_known(known)
     with tx(immediate=False) as conn:
-        s = service.get_summary(conn, as_of=asof)
+        s = service.get_summary(conn, as_of=asof, known=known_day)
     return JSONResponse(status_code=200, content=s)

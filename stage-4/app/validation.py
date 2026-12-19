@@ -1,4 +1,4 @@
-﻿import re
+import re
 from typing import Any
 
 from fastapi.responses import JSONResponse
@@ -193,6 +193,25 @@ def parse_as_of(v: str | None) -> int | None:
     if n < 0:
         raise err(422, "validation_failed", "as_of must be integer >= 0")
     return n
+
+
+def parse_known(v: str | None) -> int | None:
+    if v is None:
+        return None
+    if not re.fullmatch(r"[0-9]+", v):
+        raise err(422, "validation_failed", "known must be integer >= 0")
+    n = int(v)
+    if n < 0:
+        raise err(422, "validation_failed", "known must be integer >= 0")
+    return n
+
+
+def parse_since_strict(v: Any, day: int, ctx: str = "since") -> int:
+    if not is_int(v):
+        raise err(422, "validation_failed", f"{ctx} must be integer")
+    if v < 0 or v > day:
+        raise err(422, "validation_failed", f"{ctx} must be from 0 to day")
+    return v
 
 
 def parse_requires(v: Any, ctx: str = "requires", default_ecosystem: str = "plain") -> list[dict[str, Any]]:

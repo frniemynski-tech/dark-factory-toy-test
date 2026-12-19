@@ -1,4 +1,4 @@
-﻿from typing import Any
+from typing import Any
 
 from .db import jdump, jload
 from .validation import version_in_range
