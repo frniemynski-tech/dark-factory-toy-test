@@ -368,7 +368,7 @@ def import_state(conn, body: dict[str, Any]) -> None:
             raise err(422, "validation_failed", "last_scan_day invalid")
         if dep_id in seen_deps:
             raise err(422, "validation_failed", "duplicate deployment")
-        seen_deps.sdd(dep_id)
+        seen_deps.add(dep_id)
         conn.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows_json,last_scan_day) VALUES(?,?,?,?,?)",
                      (dep_id, team_id, criticality, jdump(windows), lsd))
         pkgs = do["packages"]
@@ -776,134 +776,144 @@ def _advisory_obj_with_history(row) -> dict[str, Any]:
 
 # Function to amend advisory
 def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    reject_extra(body, {"day", "ranges", "severity"})
-    require_fields(body, {"day"})
-    if "ranges" not in body and "severity" not in body:
-        raise err(422, "validation_failed", "body must include ranges and/or severity")
+    try:
+        reject_extra(body, {"day", "ranges", "severity"})
+        require_fields(body, {"day"})
+        if "ranges" not in body and "severity" not in body:
+            raise err(422, "validation_failed", "body must include ranges and/or severity")
 
-    day = parse_day(body["day"], "day")
-    _check_stale(conn, day)
-    aid = parse_id(advisory_id, "advisory_id")
+        day = parse_day(body["day"], "day")
+        _check_stale(conn, day)
+        aid = parse_id(advisory_id, "advisory_id")
 
-    # Check if advisory exists and is not withdrawn
-    row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
-        (aid,),
-    ).fetchone()
-    if row is None:
-        raise err(404, "not_found", "advisory not found")
-    if row["withdrawn_day"] is not None:
-        raise err(409, "withdrawn", "advisory is withdrawn")
+        # Check if advisory exists and is not withdrawn
+        row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        if row is None:
+            raise err(404, "not_found", "advisory not found")
+        if row["withdrawn_day"] is not None:
+            raise err(409, "withdrawn", "advisory is withdrawn")
 
-    current_ranges_json = row["ranges_json"]
-    current_severity = row["severity"]
-    current_ecosystem = row["ecosystem"]
+        current_ranges_json = row["ranges_json"]
+        current_severity = row["severity"]
+        current_ecosystem = row["ecosystem"]
 
-    # Parse new values, defaulting to current if not provided
-    new_ranges = current_ranges_json
-    if "ranges" in body:
-        new_ranges = jdump(parse_ranges(body["ranges"], current_ecosystem))
+        # Parse new values, defaulting to current if not provided
+        new_ranges = current_ranges_json
+        if "ranges" in body:
+            new_ranges = jdump(parse_ranges(body["ranges"], current_ecosystem))
 
-    new_severity = current_severity
-    if "severity" in body:
-        new_severity = parse_severity(body["severity"])
+        new_severity = current_severity
+        if "severity" in body:
+            new_severity = parse_severity(body["severity"])
 
-    # Update advisory
-    # Assuming 'amended_day' column exists.
-    conn.execute(
-        "UPDATE advisories SET ranges_json=?, severity=?, day_set=? WHERE advisory_id=?",
-        (new_ranges, new_severity, day, aid)
-    )
+        # Update advisory
+        conn.execute(
+            "UPDATE advisories SET ranges_json=?, severity=?, day_set=? WHERE advisory_id=?",
+            (new_ranges, new_severity, day, aid)
+        )
 
-    _accept_day(conn, day)
+        _accept_day(conn, day)
 
-    # Return updated advisory object
-    updated_row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
-        (aid,),
-    ).fetchone()
-    return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+        # Return updated advisory object
+        updated_row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+    except Exception as e:
+        # Log the error for debugging, re-raise as internal error
+        print(f"Error in amend_advisory: {e}") # Using print for logging
+        raise err(500, "internal_error", "internal error during advisory amendment") from e
 
 # Function to withdraw advisory
 def withdraw_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    reject_extra(body, {"day"})
-    require_fields(body, {"day"})
+    try:
+        reject_extra(body, {"day"})
+        require_fields(body, {"day"})
 
-    day = parse_day(body["day"], "day")
-    _check_stale(conn, day)
-    aid = parse_id(advisory_id, "advisory_id")
+        day = parse_day(body["day"], "day")
+        _check_stale(conn, day)
+        aid = parse_id(advisory_id, "advisory_id")
 
-    # Check if advisory exists and is not already withdrawn
-    row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
-        (aid,),
-    ).fetchone()
-    if row is None:
-        raise err(404, "not_found", "advisory not found")
-    if row["withdrawn_day"] is not None:
-        raise err(409, "withdrawn", "advisory already withdrawn")
+        # Check if advisory exists and is not already withdrawn
+        row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        if row is None:
+            raise err(404, "not_found", "advisory not found")
+        if row["withdrawn_day"] is not None:
+            raise err(409, "withdrawn", "advisory already withdrawn")
 
-    # Update advisory to mark as withdrawn
-    # Assuming 'withdrawn_day' column exists.
-    conn.execute("UPDATE advisories SET withdrawn_day=?, day_set=? WHERE advisory_id=?", (day, day, aid))
+        # Update advisory to mark as withdrawn
+        conn.execute("UPDATE advisories SET withdrawn_day=?, day_set=? WHERE advisory_id=?", (day, day, aid))
 
-    # Close related open exposures
-    # Spec: "From then on, the advisory exposes nothing."
-    conn.execute(
-        """
-        UPDATE exposures
-        SET closed_day = MAX(closed_day, ?) -- Only close if not already closed or closed earlier
-        WHERE advisory_id = ? AND closed_day IS NULL -- Only affect currently open exposures
-        """,
-        (day, aid)
-    )
+        # Close related open exposures
+        # Spec: "From then on, the advisory exposes nothing."
+        conn.execute(
+            """
+            UPDATE exposures
+            SET closed_day = MAX(closed_day, ?) -- Only close if not already closed or closed earlier
+            WHERE advisory_id = ? AND closed_day IS NULL -- Only affect currently open exposures
+            """,
+            (day, aid)
+        )
 
-    _accept_day(conn, day)
+        _accept_day(conn, day)
 
-    # Return updated advisory object
-    updated_row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
-        (aid,),
-    ).fetchone()
-    return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+        # Return updated advisory object
+        updated_row = conn.execute(
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+            (aid,),
+        ).fetchone()
+        return 200, {"advisory": _advisory_obj_with_history(updated_row)}
+    except Exception as e:
+        print(f"Error in withdraw_advisory: {e}")
+        raise err(500, "internal_error", "internal error during advisory withdrawal") from e
 
 # Function to create acceptance
 def create_acceptance(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    reject_extra(body, {"deployment_id", "advisory_id", "until", "day"})
-    require_fields(body, {"deployment_id", "advisory_id", "until", "day"})
+    try:
+        reject_extra(body, {"deployment_id", "advisory_id", "until", "day"})
+        require_fields(body, {"deployment_id", "advisory_id", "until", "day"})
 
-    dep_id = parse_id(body["deployment_id"], "deployment_id")
-    adv_id = parse_id(body["advisory_id"], "advisory_id")
-    until_day = parse_day(body["until"], "until")
-    day = parse_day(body["day"], "day")
+        dep_id = parse_id(body["deployment_id"], "deployment_id")
+        adv_id = parse_id(body["advisory_id"], "advisory_id")
+        until_day = parse_day(body["until"], "until")
+        day = parse_day(body["day"], "day")
 
-    _check_stale(conn, day)
+        _check_stale(conn, day)
 
-    dep_row = get_deployment_row(conn, dep_id)
-    if dep_row is None:
-        raise err(404, "not_found", "deployment not found")
-    # Replicate require_deployment_access logic for team scope
-    if caller["role"] == "team" and dep_row["team_id"] != caller["team_id"]:
-        raise err(404, "not_found", "deployment not found")
+        dep_row = get_deployment_row(conn, dep_id)
+        if dep_row is None:
+            raise err(404, "not_found", "deployment not found")
+        # Replicate require_deployment_access logic for team scope
+        if caller["role"] == "team" and dep_row["team_id"] != caller["team_id"]:
+            raise err(404, "not_found", "deployment not found")
 
-    ensure_advisory_exists(conn, adv_id)
+        ensure_advisory_exists(conn, adv_id)
 
-    if until_day < day:
-        raise err(422, "validation_failed", "until day must be at least the acceptance day")
+        if until_day < day:
+            raise err(422, "validation_failed", "until day must be at least the acceptance day")
 
-    # Insert into acceptances table
-    # Assuming an 'acceptances' table with columns: deployment_id, advisory_id, from_day, until_day, day_set
-    conn.execute(
-        "INSERT INTO acceptances(deployment_id, advisory_id, from_day, until_day, day_set) VALUES(?,?,?,?,?)",
-        (dep_id, adv_id, day, until_day, day)
-    )
+        # Insert into acceptances table
+        conn.execute(
+            "INSERT INTO acceptances(deployment_id, advisory_id, from_day, until_day, day_set) VALUES(?,?,?,?,?)",
+            (dep_id, adv_id, day, until_day, day)
+        )
 
-    # The spec implies accepted_until on the exposure record is updated.
-    # For now, we rely on other mechanisms (like recomputation) to reflect this state.
+        # The spec implies accepted_until on the exposure record is updated.
+        # For now, we rely on other mechanisms (like recomputation) to reflect this state.
 
-    _accept_day(conn, day)
+        _accept_day(conn, day)
 
-    return 201, {"acceptance": {"deployment_id": dep_id, "advisory_id": adv_id, "from": day, "until": until_day}}
+        return 201, {"acceptance": {"deployment_id": dep_id, "advisory_id": adv_id, "from": day, "until": until_day}}
+    except Exception as e:
+        print(f"Error in create_acceptance: {e}")
+        raise err(500, "internal_error", "internal error during acceptance creation") from e
 
 
 # ---------- deployments/scans/changes ----------
