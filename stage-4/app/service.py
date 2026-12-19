@@ -1,17 +1,7 @@
 ﻿from __future__ import annotations
-from typing import Any, Iterator
-import re
-import json
-import os
-import sqlite3
-from contextlib import contextmanager
+from typing import Any
 
-from fastapi.responses import JSONResponse
-
-from .versioning import ECOSYSTEMS, VersionError, compare_versions, version_in_range as vrange
-from .db import (
-    get_as_of_floor, get_max_day, jdump, jload, set_as_of_floor, set_max_day
-)
+from .db import get_as_of_floor, get_max_day, jdump, jload, set_as_of_floor, set_max_day
 from .exposure import (
     compute_weight,
     fix_by_for,
@@ -47,265 +37,75 @@ from .validation import (
 from .versioning import compare_versions
 
 
-DB_PATH = os.environ.get("DB_PATH", "/data/exposure.db")
+def _check_stale(conn, day: int) -> None:
+    if day < get_max_day(conn):
+        raise err(409, "stale_time", "day is stale")
 
 
-def _connect() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=FULL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    return conn
+def _accept_day(conn, day: int) -> None:
+    set_max_day(conn, day)
 
 
-@contextmanager
-def tx(immediate: bool = True) -> Iterator[sqlite3.Connection]:
-    conn = _connect()
-    try:
-        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-    finally:
-        conn.close()
+def _check_as_of(conn, as_of: int | None) -> int | None:
+    if as_of is None:
+        return None
+    if as_of < 0 or as_of > get_max_day(conn):
+        raise err(422, "validation_failed", "as_of must be from 0 to the highest accepted day")
+    floor = get_as_of_floor(conn)
+    if as_of < floor:
+        raise err(409, "stale_time", "as_of is before floor")
+    return as_of
 
 
-def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return any(r["name"] == column for r in rows)
-
-
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-    return row is not None
-
-
-def _create_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS teams (
-            team_id TEXT PRIMARY KEY,
-            token TEXT NOT NULL UNIQUE
-        );
-        CREATE TABLE IF NOT EXISTS deployments (
-            deployment_id TEXT PRIMARY KEY,
-            team_id TEXT NOT NULL REFERENCES teams(team_id),
-            criticality INTEGER NOT NULL,
-            windows_json TEXT NOT NULL,
-            last_scan_day INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS deployment_packages (
-            deployment_id TEXT NOT NULL,
-            ecosystem TEXT NOT NULL,
-            package TEXT NOT NULL,
-            version TEXT NOT NULL,
-            PRIMARY KEY (deployment_id, ecosystem, package)
-        );
-        CREATE TABLE IF NOT EXISTS tokens (
-            token TEXT PRIMARY KEY,
-            role TEXT NOT NULL,
-            team_id TEXT,
-            caller_scope TEXT NOT NULL,
-            active INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS token_history (
-            token TEXT PRIMARY KEY
-        );
-        CREATE TABLE IF NOT EXISTS releases (
-            ecosystem TEXT NOT NULL,
-            package TEXT NOT NULL,
-            version TEXT NOT NULL,
-            day INTEGER NOT NULL,
-            requires_json TEXT NOT NULL DEFAULT '[]',
-            PRIMARY KEY (ecosystem, package, version)
-        );
-        CREATE TABLE IF NOT EXISTS advisories (
-            advisory_id TEXT PRIMARY KEY,
-            ecosystem TEXT NOT NULL,
-            package TEXT NOT NULL,
-            ranges_json TEXT NOT NULL,
-            severity INTEGER NOT NULL,
-            likelihood INTEGER NOT NULL,
-            published_day INTEGER NOT NULL,
-            exploited_day INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS plans (
-            day INTEGER PRIMARY KEY,
-            slots INTEGER NOT NULL,
-            upgrades_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS exposures (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            deployment_id TEXT NOT NULL,
-            advisory_id TEXT NOT NULL,
-            ecosystem TEXT NOT NULL,
-            package TEXT NOT NULL,
-            opened_day INTEGER NOT NULL,
-            fix_by INTEGER NOT NULL,
-            closed_day INTEGER,
-            via_json TEXT NOT NULL DEFAULT '[]'
-        );
-        CREATE TABLE IF NOT EXISTS yanks (
-            ecosystem TEXT NOT NULL,
-            package TEXT NOT NULL,
-            version TEXT NOT NULL,
-            day INTEGER NOT NULL,
-            PRIMARY KEY (ecosystem, package, version)
-        );
-        CREATE TABLE IF NOT EXISTS freezes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            deployment_id TEXT NOT NULL,
-            from_day INTEGER NOT NULL,
-            until_day INTEGER NOT NULL,
-            day_set INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS idempotency (
-            caller_scope TEXT NOT NULL,
-            idem_key TEXT NOT NULL,
-            path TEXT NOT NULL,
-            body_hash TEXT NOT NULL,
-            status INTEGER NOT NULL,
-            response_json TEXT NOT NULL,
-            PRIMARY KEY (caller_scope, idem_key)
-        );
-        CREATE TABLE IF NOT EXISTS deployment_scans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            deployment_id TEXT NOT NULL,
-            day INTEGER NOT NULL,
-            packages_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS deployment_changes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            deployment_id TEXT NOT NULL,
-            day INTEGER NOT NULL,
-            criticality INTEGER NOT NULL,
-            windows_json TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_releases_pkg ON releases(ecosystem, package);
-        CREATE INDEX IF NOT EXISTS idx_advisories_pkg ON advisories(ecosystem, package);
-        CREATE INDEX IF NOT EXISTS idx_exposures_dep_adv_closed ON exposures(deployment_id, advisory_id, closed_day);
-        CREATE INDEX IF NOT EXISTS idx_exposures_adv_closed ON exposures(advisory_id, closed_day);
-        CREATE INDEX IF NOT EXISTS idx_exposures_dep_eco_pkg ON exposures(deployment_id, ecosystem, package, closed_day);
-        CREATE INDEX IF NOT EXISTS idx_deployments_team ON deployments(team_id);
-        CREATE INDEX IF NOT EXISTS idx_freezes_dep ON freezes(deployment_id, from_day, until_day);
-        CREATE INDEX IF NOT EXISTS idx_yanks_pkg ON yanks(ecosystem, package);
-        CREATE INDEX IF NOT EXISTS idx_dep_scans_dep_day ON deployment_scans(deployment_id, day, id);
-        CREATE INDEX IF NOT EXISTS idx_dep_changes_dep_day ON deployment_changes(deployment_id, day, id);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_exposures_open_unique
-            ON exposures(deployment_id, advisory_id) WHERE closed_day IS NULL;
-        """
+def _record_scan(conn, deployment_id: str, day: int, packages: list[dict[str, Any]]) -> None:
+    conn.execute(
+        "INSERT INTO deployment_scans(deployment_id, day, packages_json) VALUES(?,?,?)",
+        (deployment_id, day, jdump(packages)),
     )
 
 
-def _migrate_stage1(conn: sqlite3.Connection) -> None:
-    # stage1 releases had (package,version,day) no ecosystem
-    if _table_exists(conn, "releases") and not _has_column(conn, "releases", "ecosystem"):
-        conn.execute("ALTER TABLE releases RENAME TO releases_v1")
-        conn.execute("ALTER TABLE deployment_packages RENAME TO deployment_packages_v1")
-        conn.execute("ALTER TABLE advisories RENAME TO advisories_v1")
-        conn.execute("ALTER TABLE exposures RENAME TO exposures_v1")
-        conn.execute("ALTER TABLE plans RENAME TO plans_v1")
-        _create_schema(conn)
-        conn.execute("INSERT INTO releases(ecosystem,package,version,day) SELECT 'plain',package,version,day FROM releases_v1")
-        conn.execute("INSERT INTO deployment_packages(deployment_id,ecosystem,package,version) SELECT deployment_id,'plain',package,version FROM deployment_packages_v1")
-        conn.execute("INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day) SELECT advisory_id,'plain',package,ranges_json,severity,likelihood,published_day,exploited_day FROM advisories_v1")
-        conn.execute("INSERT INTO exposures(id,deployment_id,advisory_id,ecosystem,package,opened_day,fix_by,closed_day) SELECT id,deployment_id,advisory_id,'plain',package,opened_day,fix_by,closed_day FROM exposures_v1")
-        for row in conn.execute("SELECT day, slots, upgrades_json FROM plans_v1").fetchall():
-            ups = json.loads(row["upgrades_json"])
-            new_ups = []
-            for u in ups:
-                nu = {"deployment_id": u["deployment_id"], "ecosystem": u.get("ecosystem", "plain"), "package": u["package"], "version": u["version"]}
-                new_ups.append(nu)
-            conn.execute("INSERT OR REPLACE INTO plans(day,slots,upgrades_json) VALUES(?,?,?)", (row["day"], row["slots"], json.dumps(new_ups, separators=(",", ":"), ensure_ascii=False)))
-        conn.execute("DROP TABLE releases_v1")
-        conn.execute("DROP TABLE deployment_packages_v1")
-        conn.execute("DROP TABLE advisories_v1")
-        conn.execute("DROP TABLE exposures_v1")
-        conn.execute("DROP TABLE plans_v1")
+def _record_change(conn, deployment_id: str, day: int, criticality: int, windows: list[int]) -> None:
+    conn.execute(
+        "INSERT INTO deployment_changes(deployment_id, day, criticality, windows_json) VALUES(?,?,?,?)",
+        (deployment_id, day, criticality, jdump(windows)),
+    )
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
-    if _table_exists(conn, table) and not _has_column(conn, table, column):
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+def _latest_scan_at(conn, deployment_id: str, as_of: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT day, packages_json FROM deployment_scans WHERE deployment_id=? AND day <= ? ORDER BY day DESC, id DESC LIMIT 1",
+        (deployment_id, as_of),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"day": int(row["day"]), "packages": jload(row["packages_json"])}
 
 
-def init_db() -> None:
-    conn = _connect()
-    try:
-        # executescript issues implicit commits; do schema setup outside explicit tx
-        _create_schema(conn)
-        _migrate_stage1(conn)
-        # stage-2 -> stage-3 migrations
-        _ensure_column(conn, "releases", "requires_json", "TEXT NOT NULL DEFAULT '[]'")
-        _ensure_column(conn, "exposures", "via_json", "TEXT NOT NULL DEFAULT '[]'")
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
-            if row is None:
-                conn.execute("INSERT INTO meta(key, value) VALUES('max_day', '0')")
-            floor = conn.execute("SELECT value FROM meta WHERE key='as_of_floor'").fetchone()
-            if floor is None:
-                conn.execute("INSERT INTO meta(key, value) VALUES('as_of_floor', '0')")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-    finally:
-        conn.close()
+def _latest_change_at(conn, deployment_id: str, as_of: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT day, criticality, windows_json FROM deployment_changes WHERE deployment_id=? AND day <= ? ORDER BY day DESC, id DESC LIMIT 1",
+        (deployment_id, as_of),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"day": int(row["day"]), "criticality": int(row["criticality"]), "windows": jload(row["windows_json"])}
 
 
-def get_max_day(conn: sqlite3.Connection | None = None) -> int:
-    if conn is not None:
-        row = conn.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
-        return int(row["value"]) if row else 0
-    c = _connect()
-    try:
-        row = c.execute("SELECT value FROM meta WHERE key='max_day'").fetchone()
-        return int(row["value"]) if row else 0
-    finally:
-        c.close()
+def _find_release(conn, ecosystem: str, package: str, version: str):
+    rows = conn.execute("SELECT ecosystem, package, version, day, requires_json FROM releases WHERE ecosystem=? AND package=?", (ecosystem, package)).fetchall()
+    for r in rows:
+        if version_eq(ecosystem, r["version"], version):
+            return dict(r)
+    return None
 
 
-def set_max_day(conn: sqlite3.Connection, day: int) -> None:
-    cur = get_max_day(conn)
-    if day > cur:
-        conn.execute("UPDATE meta SET value=? WHERE key='max_day'", (str(day),))
+def _release_exists_same(conn, ecosystem: str, package: str, version: str) -> bool:
+    return _find_release(conn, ecosystem, package, version) is not None
 
 
-def get_as_of_floor(conn: sqlite3.Connection | None = None) -> int:
-    if conn is not None:
-        row = conn.execute("SELECT value FROM meta WHERE key='as_of_floor'").fetchone()
-        return int(row["value"]) if row else 0
-    c = _connect()
-    try:
-        row = c.execute("SELECT value FROM meta WHERE key='as_of_floor'").fetchone()
-        return int(row["value"]) if row else 0
-    finally:
-        c.close()
-
-
-def set_as_of_floor(conn: sqlite3.Connection, day: int) -> None:
-    cur = get_as_of_floor(conn)
-    if day > cur:
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('as_of_floor', ?)", (str(day),))
-
-
-def jdump(obj: Any) -> str:
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
-
-
-def jload(s: str) -> Any:
-    return json.loads(s)
+def _is_yanked(conn, ecosystem: str, package: str, version_raw: str) -> bool:
+    row = conn.execute("SELECT 1 FROM yanks WHERE ecosystem=? AND package=? AND version=? ", (ecosystem, package, version_raw)).fetchone()
+    return row is not None
 
 
 # ---------- reset/export/import ----------
@@ -409,7 +209,7 @@ def export_state(conn) -> dict[str, Any]:
         })
     plans = []
     for p in rows("SELECT day, slots, upgrades_json FROM plans ORDER BY day"):
-        plans.append({"day": p["day"], "slots": p["slots"], "upgrades": jload(p["upgrades_json"])})
+        plans.append({"day": p["day"], "slots": p["slots"], "upgrades": jload(p["upgrades_json"])}))
     exposures = []
     for e in rows("SELECT deployment_id, advisory_id, ecosystem, package, opened_day, fix_by, closed_day, via_json FROM exposures ORDER BY id"):
         exposures.append({"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"], "ecosystem": e["ecosystem"], "package": e["package"], "opened_day": e["opened_day"], "fix_by": e["fix_by"], "closed_day": e["closed_day"], "via": jload(e.get("via_json") or "[]")})
@@ -417,10 +217,10 @@ def export_state(conn) -> dict[str, Any]:
     freezes = rows("SELECT deployment_id, from_day as "from", until_day as "until", day_set as day FROM freezes ORDER BY id")
     deployment_scans = []
     for srow in rows("SELECT deployment_id, day, packages_json FROM deployment_scans ORDER BY id"):
-        deployment_scans.append({"deployment_id": srow["deployment_id"], "day": srow["day"], "packages": jload(srow["packages_json"])})
+        deployment_scans.append({"deployment_id": srow["deployment_id"], "day": srow["day"], "packages": jload(srow["packages_json"])}))
     deployment_changes = []
     for crow in rows("SELECT deployment_id, day, criticality, windows_json FROM deployment_changes ORDER BY id"):
-        deployment_changes.append({"deployment_id": crow["deployment_id"], "day": crow["day"], "criticality": crow["criticality"], "windows": jload(crow["windows_json"])})
+        deployment_changes.append({"deployment_id": crow["deployment_id"], "day": crow["day"], "criticality": crow["criticality"], "windows": jload(crow["windows_json"])}))
     idempo = rows("SELECT caller_scope, idem_key, path, body_hash, status, response_json FROM idempotency ORDER BY caller_scope, idem_key")
     for r in idempo:
         r["response"] = jload(r.pop("response_json"))
@@ -567,7 +367,7 @@ def import_state(conn, body: dict[str, Any]) -> None:
             raise err(422, "validation_failed", "last_scan_day invalid")
         if dep_id in seen_deps:
             raise err(422, "validation_failed", "duplicate deployment")
-        seen_deps.add(dep_id)
+        seen_deps.abspathd(dep_id)
         conn.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows_json,last_scan_day) VALUES(?,?,?,?,?)",
                      (dep_id, team_id, criticality, jdump(windows), lsd))
         pkgs = do["packages"]
@@ -635,10 +435,8 @@ def import_state(conn, body: dict[str, Any]) -> None:
         exd = ao["exploited_day"]
         if exd is not None:
             exd = parse_day(exd, "exploited_day")
-        conn.execute(
-            "INSERT INTO advisories(advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day) VALUES(?,?,?,?,?,?,?,?)",
-            (aid, eco, pkg, jdump(ranges), sev, like, pub, exd),
-        )
+        conn.execute("INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day) VALUES(?,?,?,?,?,?,?,?)",
+                     (aid, eco, pkg, jdump(ranges), sev, like, pub, exd))
 
     for p in body["plans"]:
         po = expect_object(p, "plan")
@@ -707,7 +505,30 @@ def import_state(conn, body: dict[str, Any]) -> None:
         conn.execute("INSERT INTO exposures(deployment_id,advisory_id,ecosystem,package,opened_day,fix_by,closed_day,via_json) VALUES(?,?,?,?,?,?,?,?)",
                      (dep_id, adv_id, eco, pkg, opened, fix_by, closed, jdump(via)))
 
-    if mode != "stage1" and ("deployment_scans" in body or "deployment_changes" in body):
+    if mode != "stage1":
+        for y in body["yanks"]:
+            yo = expect_object(y, "yank")
+            reject_extra(yo, {"ecosystem","package","version","day"}, "yank")
+            require_fields(yo, {"ecosystem","package","version","day"}, "yank")
+            eco = parse_ecosystem_optional(yo)
+            pkg = parse_name(yo["package"], "package")
+            ver = parse_version(yo["version"], eco, "version")
+            day = parse_day(yo["day"], "day")
+            conn.execute("INSERT OR IGNORE INTO yanks(ecosystem,package,version,day) VALUES(?,?,?,?)", (eco, pkg, ver, day))
+        for f in body["freezes"]:
+            fo = expect_object(f, "freeze")
+            reject_extra(fo, {"deployment_id","from","until","day"}, "freeze")
+            require_fields(fo, {"deployment_id","from","until","day"}, "freeze")
+            dep_id = parse_id(fo["deployment_id"], "deployment_id")
+            fr = parse_day(fo["from"], "from")
+            until = parse_day(fo["until"], "until")
+            day = parse_day(fo["day"], "day")
+            if fr < day or until < fr:
+                raise err(422, "validation_failed", "freeze range invalid")
+            conn.execute("INSERT INTO freezes(deployment_id,from_day,until_day,day_set) VALUES(?,?,?,?)", (dep_id, fr, until, day))
+
+    # history (stage-3 fidelity). Backward-compatible: reconstruct minimal history when missing.
+    if mode == "stage3" and ("deployment_scans" in body or "deployment_changes" in body):
         for sc in body.get("deployment_scans", []):
             so = expect_object(sc, "deployment_scans[]")
             reject_extra(so, {"deployment_id","day","packages"}, "deployment_scans[]")
@@ -856,6 +677,8 @@ def _advisory_obj(row) -> dict[str, Any]:
         "likelihood": int(row["likelihood"]),
         "published_day": int(row["published_day"]),
         "exploited_day": int(row["exploited_day"]) if row["exploited_day"] is not None else None,
+        "amended_day": int(row["amended_day"]) if row["amended_day"] is not None else None,
+        "withdrawn_day": int(row["withdrawn_day"]) if row["withdrawn_day"] is not None else None,
     }
 
 
@@ -892,6 +715,85 @@ def create_advisory(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     return 201, {"advisory": advisory}
 
 
+def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"day", "ranges", "severity"})
+    require_fields(body, {"day"})
+    if "ranges" not in body and "severity" not in body:
+        raise err(422, "validation_failed", "body must include ranges and/or severity")
+
+    day = parse_day(body["day"], "day")
+    _check_stale(conn, day)
+
+    aid = parse_id(advisory_id, "advisory_id")
+    # Fetch existing advisory data
+    row = conn.execute(
+        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+        (aid,),
+    ).fetchone()
+    if row is None:
+        raise err(404, "not_found", "advisory not found")
+    if row["withdrawn_day"] is not None:
+        raise err(409, "withdrawn", "advisory is already withdrawn")
+
+    # Determine new amended_day
+    current_amended_day = row["amended_day"]
+    if current_amended_day is None or day > current_amended_day:
+        new_amended_day = day
+    else:
+        new_amended_day = current_amended_day
+
+    # Parse and update ranges and severity
+    ranges_json = row["ranges_json"]
+    if "ranges" in body:
+        ecosystem = row["ecosystem"] # Use existing ecosystem from the advisory
+        ranges_json = jdump(parse_ranges(body["ranges"], ecosystem))
+
+    current_severity = int(row["severity"])
+    if "severity" in body:
+        new_severity = parse_severity(body["severity"])
+    else:
+        new_severity = current_severity
+
+    conn.execute(
+        "UPDATE advisories SET amended_day=?, ranges_json=?, severity=? WHERE advisory_id=?",
+        (new_amended_day, ranges_json, new_severity, advisory_id),
+    )
+
+    # Fetch the updated advisory object to return
+    updated_row = conn.execute(
+        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+        (advisory_id,),
+    ).fetchone()
+    _accept_day(conn, day)
+    return 200, {"advisory": _advisory_obj(updated_row)}
+
+def withdraw_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    reject_extra(body, {"day"})
+    require_fields(body, {"day"})
+    day = parse_day(body["day"], "day")
+    _check_stale(conn, day)
+
+    aid = parse_id(advisory_id, "advisory_id")
+    # Fetch existing advisory data
+    row = conn.execute(
+        "SELECT advisory_id, withdrawn_day FROM advisories WHERE advisory_id=?",
+        (aid,),
+    ).fetchone()
+    if row is None:
+        raise err(404, "not_found", "advisory not found")
+    if row["withdrawn_day"] is not None:
+        raise err(409, "withdrawn", "advisory already withdrawn")
+
+    conn.execute("UPDATE advisories SET withdrawn_day=? WHERE advisory_id=?", (day, advisory_id))
+
+    # Fetch the updated advisory object to return
+    updated_row = conn.execute(
+        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+        (advisory_id,),
+    ).fetchone()
+    _accept_day(conn, day)
+    return 200, {"advisory": _advisory_obj(updated_row)}
+
 def mark_exploited(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     reject_extra(body, {"day"})
     require_fields(body, {"day"})
@@ -905,19 +807,18 @@ def mark_exploited(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
         raise err(404, "not_found", "advisory not found")
     if row["exploited_day"] is not None:
         raise err(409, "already_exploited", "advisory already exploited")
-    conn.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=?", (day, advisory_id))
+    conn.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=? ", (day, advisory_id))
     row2 = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
+        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=? ",
         (advisory_id,),
     ).fetchone()
     _accept_day(conn, day)
     return 200, {"advisory": _advisory_obj(row2)}
 
-
 def get_advisory(conn, advisory_id: str) -> dict[str, Any]:
     aid = parse_id(advisory_id, "advisory_id")
     row = conn.execute(
-        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
+        "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
         (aid,),
     ).fetchone()
     if row is None:
@@ -1077,16 +978,28 @@ def create_freeze(conn, caller: dict[str, Any], body: dict[str, Any]) -> tuple[i
         raise err(404, "not_found", "deployment not found")
     if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
         raise err(404, "not_found", "deployment not found")
-    conn.execute("INSERT INTO freezes(deployment_id, from_day, until_day, day_set) VALUES(?,?,?,?)", (deployment_id, fr, until, day))
+    conn.execute("INSERT INTO freezes(deployment_id,from_day,until_day,day_set) VALUES(?,?,?,?)", (deployment_id, fr, until, day))
     _accept_day(conn, day)
     return 201, {"freeze": {"deployment_id": deployment_id, "from": fr, "until": until, "day": day}}
 
 
 # ---------- exposures listing ----------
 
-def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None) -> tuple[list[dict[str, Any]], bool]:
+def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None, known: int | None = None) -> tuple[list[dict[str, Any]], bool]:
     _check_as_of(conn, as_of)
-    ref_day = get_max_day(conn) if as_of is None else as_of
+    _check_as_of(conn, known) # Validate known similar to as_of
+
+    if as_of is None:
+        current_max_day = get_max_day(conn)
+        if known is not None:
+            ref_day = min(current_max_day, known)
+        else:
+            ref_day = current_max_day
+    else:
+        ref_day = as_of
+        # If known is provided and is earlier than as_of, it might indicate an issue
+        # or specific range. For now, assume as_of is primary for state evaluation.
+
     params: list[Any] = []
     where = ["e.closed_day IS NULL" if as_of is None else "(e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?))"]
     if as_of is not None:
@@ -1115,6 +1028,43 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
     rows = conn.execute(sql, tuple(params)).fetchall()
     has_more = len(rows) > limit
     rows = rows[:limit]
+
+    # Filter out accepted exposures on ref_day
+    filtered_rows = []
+    for r in rows:
+        dep_id = r["deployment_id"]
+        adv_id = r["advisory_id"]
+        
+        # Check if exposure is open at ref_day.
+        # If as_of is None, ref_day is max_day, so we check against closed_day IS NULL.
+        # If as_of is not None, ref_day is as_of, we check using opened_day and closed_day relative to ref_day.
+        is_open_at_ref_day = (
+            (as_of is None and r["closed_day"] is None) or
+            (as_of is not None and r["opened_day"] <= ref_day and (r["closed_day"] is None or r["closed_day"] > ref_day))
+        )
+
+        # If the exposure is open at ref_day, check for acceptance
+        is_accepted_on_ref_day = False
+        if is_open_at_ref_day:
+            acceptance_row = conn.execute(
+                "SELECT 1 FROM acceptances WHERE deployment_id=? AND advisory_id=? AND day <= ? AND "until" >= ?",
+                (dep_id, adv_id, ref_day, ref_day),
+            ).fetchone()
+            if acceptance_row is not None:
+                is_accepted_on_ref_day = True
+
+        # Exclude if it's open and accepted on ref_day
+        if is_open_at_ref_day and is_accepted_on_ref_day:
+            continue # Skip this exposure
+
+        # Otherwise, include it
+        filtered_rows.append(r)
+
+    # Reassign 'rows' to the filtered list and proceed with pagination and item creation
+    rows = filtered_rows
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
     pkg_cache: dict[tuple[str, int | None], dict[tuple[str, str], str]] = {}
     items = []
     for r in rows:
@@ -1123,7 +1073,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         if cache_key not in pkg_cache:
             pkgs = _deployment_packages_at(conn, dep_id, as_of)
             pkg_cache[cache_key] = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
-        version = pkg_cache[cache_key].get((r["ecosystem"], r["package"]), "")
+        version = pkg_cache[cache_key].get((r["ecosystem"], r["package"])), "")
         adv_row = conn.execute(
             "SELECT exploited_day FROM advisories WHERE advisory_id=?",
             (r["advisory_id"],),
@@ -1185,273 +1135,90 @@ def _plan_slots_used(upgrades: list[dict[str, Any]]) -> int:
                     break
 
             if not found:
-                slots += 1
                 seen_groups.append((eco, u["package"], u["version"]))
+                slots += 1
     return slots
 
-# --- Stage 4 Feature Implementation ---
 
-def _find_satisfying_release(
-    conn: sqlite3.Connection,
-    ecosystem: str,
-    package: str,
-    requirement_range: dict[str, Any],
-    current_day: int
-) -> dict[str, Any] | None:
-    """
-    Finds a deterministic satisfying released, non-yanked version for a given range requirement.
-    Picks the lowest version >= introduced that satisfies the range and is released and non-yanked.
-    """
-    # Fetch all releases for the package and ecosystem up to the current day.
-    # Order by day first to ensure we consider releases chronologically if needed,
-    # but the primary sorting for deterministic choice will be by version.
-    release_rows = conn.execute(
-        "SELECT ecosystem, package, version, day, requires_json FROM releases WHERE ecosystem=? AND package=? AND day <= ? ORDER BY day ASC",
-        (ecosystem, package, current_day)
-    ).fetchall()
+def _normalize_target_version_for_plan(upgrades: list[dict[str, Any]], ecosystem: str, package: str, version: str) -> str:
+    if ecosystem == "plain":
+        return version
+    for u in upgrades:
+        if u["ecosystem"] == ecosystem and u["package"] == package and version_eq(ecosystem, u["version"], version):
+            return u["version"]
+    return version
 
-    # Fetch all yanks effective up to the current day for this package/ecosystem.
-    yank_rows = conn.execute(
-        "SELECT version FROM yanks WHERE day <= ? AND ecosystem=? AND package=?",
-        (current_day, ecosystem, package)
-    ).fetchall()
-    yanked_versions = {yr["version"] for yr in yank_rows}
 
-    satisfying_releases = []
-    for r in release_rows:
-        version = r["version"]
-        release_day = r["day"]
+def _can_add_upgrade(plan_upgrades: list[dict[str, Any]], deployment_id: str, ecosystem: str, package: str, version: str, slots_limit: int) -> bool:
+    for u in plan_upgrades:
+        if u["deployment_id"] == deployment_id and u["ecosystem"] == ecosystem and u["package"] == package:
+            return False
+    candidate = list(plan_upgrades) + [{"deployment_id": deployment_id, "ecosystem": ecosystem, "package": package, "version": version}]
 
-        # Check if yanked
-        if version in yanked_versions:
-            continue
+# ---------- summary ----------
 
-        # Check if satisfies range
-        if not version_in_range(ecosystem, version, requirement_range):
-            continue
+def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dict[str, Any]:
+    _check_as_of(conn, as_of)
+    _check_as_of(conn, known) # Validate known similar to as_of
 
-        satisfying_releases.append({
-            "ecosystem": r["ecosystem"],
-            "package": r["package"],
-            "version": version,
-            "day": release_day,
-            "requires": jload(r["requires_json"])
-        })
-
-    if not satisfying_releases:
-        return None
-
-    # Deterministic selection: pick the lowest version >= introduced that satisfies the range.
-    # Sorting by version string lexicographically, using compare_versions for robustness.
-    # The requirement is for the 'lowest version' which implies sorting ascending.
-    satisfying_releases.sort(key=lambda r: r["version"]) # Default string sort; consider compare_versions if necessary for complex versioning
-
-    # Return the first one after sorting (lowest version)
-    return satisfying_releases[0]
-
-# Placeholder for recursive dependency closure logic.
-# A full implementation would involve graph traversal to ensure all dependencies are met.
-def _resolve_dependency_closure(
-    conn: sqlite3.Connection,
-    target_package_info: dict[str, Any],
-    current_day: int,
-    visited_nodes: set[tuple[str, str, str]] | None = None
-) -> Iterator[dict[str, Any]]:
-    """
-    Recursively resolves dependencies for a given package/version.
-    Yields all required packages (and their versions) to satisfy the target.
-    This is a simplified placeholder. A full implementation would handle cycles,
-    range satisfaction, and deterministic version selection for indirect dependencies.
-    """
-    if visited_nodes is None:
-        visited_nodes = set()
-
-    ecosystem = target_package_info["ecosystem"]
-    package = target_package_info["package"]
-    version = target_package_info["version"]
-
-    node = (ecosystem, package, version)
-    if node in visited_nodes:
-        # Cycle detected. For simplicity, we stop recursion for this path.
-        # A real implementation might raise an error or return a specific status.
-        return
-
-    visited_nodes.add(node)
-
-    # Find the release details for the target package/version
-    release = conn.execute(
-        "SELECT ecosystem, package, version, requires_json FROM releases WHERE ecosystem=? AND package=? AND version=? AND day <= ?",
-        (ecosystem, package, version, current_day)
-    ).fetchone()
-
-    if release is None:
-        # Dependency not found or not released by current_day.
-        # This implies an unresolvable dependency.
-        # In a full implementation, this would likely result in an invalid plan.
-        # For now, we yield nothing further down this path.
-        return
-
-    # Yield the current package as part of the closure
-    yield {
-        "ecosystem": release["ecosystem"],
-        "package": release["package"],
-        "version": release["version"]
-    }
-
-    # Process requirements for this release
-    requirements = jload(release["requires_json"])
-    for req in requirements:
-        # For each requirement, recursively resolve its closure.
-        # Find the best satisfying version for the requirement.
-        satisfying_version_info = _find_satisfying_release(
-            conn,
-            req["ecosystem"],
-            req["package"],
-            req.get("range", {}), # Pass the range object from the requirement
-            current_day
-        )
-
-        if satisfying_version_info:
-            # Recursively call for the found satisfying version
-            yield from _resolve_dependency_closure(
-                conn,
-                satisfying_version_info,
-                current_day,
-                visited_nodes.copy() # Pass a copy to avoid side effects on other branches
-            )
+    if as_of is None:
+        current_max_day = get_max_day(conn)
+        if known is not None:
+            ref_day = min(current_max_day, known)
         else:
-            # If a dependency cannot be satisfied, this path might lead to an invalid plan.
-            # The PLAN.md implies cycles are invalid and missing requirements cause issues.
-            pass # This path is unresolvable.
+            ref_day = current_max_day
+    else:
+        ref_day = as_of
+        # If known is provided and is earlier than as_of, it might indicate an issue
+        # or specific range. For now, assume as_of is primary for state evaluation.
 
+    if as_of is None:
+        open_rows = conn.execute(
+            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.fix_by, d.criticality, a.severity, a.exploited_day "
+            "FROM exposures e "
+            "JOIN deployments d ON d.deployment_id = e.deployment_id "
+            "JOIN advisories a ON a.advisory_id = e.advisory_id "
+            "WHERE e.closed_day IS NULL"
+        ).fetchall()
+    else:
+        open_rows = conn.execute(
+            "SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.fix_by, a.severity, a.exploited_day "
+            "FROM exposures e "
+            "JOIN advisories a ON a.advisory_id = e.advisory_id "
+            "WHERE e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?)",
+            (as_of, as_of),
+        ).fetchall()
+    open_exposures = len(open_rows)
+    overdue = 0
+    exploited_open = 0
+    risk = 0
+    crit_cache: dict[str, int] = {}
+    for r in open_rows:
+        fix_by = int(r["fix_by"])
+        exploited_day = int(r["exploited_day"]) if r["exploited_day"] is not None else None
+        is_overdue = ref_day > fix_by
+        if is_overdue:
+            overdue += 1
+        if exploited_day is not None and exploited_day <= ref_day:
+            exploited_open += 1
+        if as_of is None:
+            criticality = int(r["criticality"])
+        else:
+            dep_id = r["deployment_id"]
+            if dep_id not in crit_cache:
+                change = _latest_change_at(conn, dep_id, as_of)
+                if change is not None:
+                    crit_cache[dep_id] = int(change["criticality"])
+                else:
+                    dep = get_deployment_row(conn, dep_id)
+                    crit_cache[dep_id] = int(dep["criticality"]) if dep else 0
+            criticality = crit_cache[dep_id]
 
-# Placeholder for the POST /plans endpoint handler.
-# This function demonstrates where the dependency resolution and validation logic would be integrated.
-# The actual handler for POST /plans might be in main.py or another service module.
-def validate_plan(
-    conn: sqlite3.Connection,
-    parsed_plan: dict[str, Any],
-    current_day: int
-) -> None:
-    """
-    Validates a plan proposal based on Stage 4 requirements.
-    Checks for: released targets, non-yanked status, recursive dependency satisfaction,
-    cycles, and slot availability.
-    This is a high-level outline; a full implementation would be significantly more detailed.
-    """
-    # For each upgrade target in parsed_plan["upgrades"]:
-    #   1. Check if the target is released and not yanked on current_day.
-    #   2. Recursively resolve its dependency closure.
-    #   3. Ensure no cycles and all dependencies are met.
-    #   4. If a dependency is not met, the plan must include upgrades for it.
-    #   5. Check slot availability.
-
-    # The PLAN.md requires "selected upgrade targets must be released, non-yanked, and dependency-satisfiable recursively".
-    # This implies a check against the 'releases' and 'yanks' tables for each target,
-    # and a recursive call to ensure all its dependencies are also met by planned or existing versions.
-
-    # This is a complex recursive validation process. For now, the core helper
-    # _find_satisfying_release is implemented, and _resolve_dependency_closure is a placeholder.
-    # The integration into the actual plan validation flow would require finding the handler
-    # for POST /plans and incorporating these checks.
-
-    # Placeholder: If any of these checks fail, an err() should be raised.
-    # For example, to check a single upgrade target:
-    # target_upgrade = parsed_plan["upgrades"][0] # Example target
-    # target_info = {
-    #     "ecosystem": target_upgrade["ecosystem"],
-    #     "package": target_upgrade["package"],
-    #     "version": target_upgrade["version"]
-    # }
-    #
-    # # Check if target itself is released and not yanked
-    # release_info = _find_release(conn, target_info["ecosystem"], target_info["package"], target_info["version"]) # Assuming _find_release exists and works
-    # if release_info is None:
-    #     raise err(422, "validation_failed", f"Target upgrade {target_info['ecosystem']}/{target_info['package']}@{target_info['version']} is not released.")
-    # if _is_yanked(conn, target_info["ecosystem"], target_info["package"], target_info["version"]):
-    #     raise err(422, "validation_failed", f"Target upgrade {target_info['ecosystem']}/{target_info['package']}@{target_info['version']} is yanked.")
-    #
-    # # Recursively check dependencies
-    # try:
-    #     # Collect all dependencies needed for the plan targets
-    #     all_required_packages = set()
-    #     for upgrade in parsed_plan["upgrades"]:
-    #         # Add the target itself to the set of required packages
-    #         all_required_packages.add((upgrade["ecosystem"], upgrade["package"], upgrade["version"]))
-    #         # Resolve its closure
-    #         for dep_pkg in _resolve_dependency_closure(conn, upgrade, current_day):
-    #             all_required_packages.add((dep_pkg["ecosystem"], dep_pkg["package"], dep_pkg["version"]))
-    #
-    #     # Now, for each package in all_required_packages, ensure it's either
-    #     # covered by an upgrade in the plan or available in current deployment versions.
-    #     # This part is quite complex and requires careful state management.
-    #
-    # except Exception as e: # Catch potential errors from recursive calls (e.g., cycles, unresolvable deps)
-    #     raise err(422, "validation_failed", f"Dependency resolution failed: {e}")
-    #
-    # # Check slot availability (using _plan_slots_used)
-    # # Check for freezes (_is_frozen)
-
-    pass # Placeholder for completed validation logic
-
-
-# ---------- tokens ----------
-
-def _check_stale(conn, day: int) -> None:
-    if day < get_max_day(conn):
-        raise err(409, "stale_time", "day is stale")
-
-
-def _accept_day(conn, day: int) -> None:
-    set_max_day(conn, day)
-
-
-def _record_scan(conn, deployment_id: str, day: int, packages: list[dict[str, Any]]) -> None:
-    conn.execute(
-        "INSERT INTO deployment_scans(deployment_id, day, packages_json) VALUES(?,?,?)",
-        (deployment_id, day, jdump(packages)),
-    )
-
-
-def _record_change(conn, deployment_id: str, day: int, criticality: int, windows: list[int]) -> None:
-    conn.execute(
-        "INSERT INTO deployment_changes(deployment_id, day, criticality, windows_json) VALUES(?,?,?,?)",
-        (deployment_id, day, criticality, jdump(windows)),
-    )
-
-
-def _latest_scan_at(conn, deployment_id: str, as_of: int) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT day, packages_json FROM deployment_scans WHERE deployment_id=? AND day <= ? ORDER BY day DESC, id DESC LIMIT 1",
-        (deployment_id, as_of),
-    ).fetchone()
-    if row is None:
-        return None
-    return {"day": int(row["day"]), "packages": jload(row["packages_json"])}
-
-
-def _latest_change_at(conn, deployment_id: str, as_of: int) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT day, criticality, windows_json FROM deployment_changes WHERE deployment_id=? AND day <= ? ORDER BY day DESC, id DESC LIMIT 1",
-        (deployment_id, as_of),
-    ).fetchone()
-    if row is None:
-        return None
-    return {"day": int(row["day"]), "criticality": int(row["criticality"]), "windows": jload(row["windows_json"])}
-
-
-def _find_release(conn, ecosystem: str, package: str, version: str):
-    rows = conn.execute("SELECT ecosystem, package, version, day, requires_json FROM releases WHERE ecosystem=? AND package=? AND version=?", (ecosystem, package, version)).fetchall()
-    for r in rows:
-        return dict(r)
-    return None
-
-
-def _release_exists_same(conn, ecosystem: str, package: str, version: str) -> bool:
-    return _find_release(conn, ecosystem, package, version) is not None
-
-
-def _is_yanked(conn, ecosystem: str, package: str, version_raw: str) -> bool:
-    row = conn.execute("SELECT 1 FROM yanks WHERE ecosystem=? AND package=? AND version=? AND day <= (SELECT value FROM meta WHERE key='max_day')", (ecosystem, package, version_raw)).fetchone() # Added day check
-    return row is not None
-
+        risk += compute_weight(criticality, int(r["severity"]), exploited_day, ref_day, fix_by)
+    return {
+        "day": ref_day,
+        "open_exposures": open_exposures,
+        "overdue": overdue,
+        "exploited_open": exploited_open,
+        "risk": risk,
+    }
