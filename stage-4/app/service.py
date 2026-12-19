@@ -38,7 +38,7 @@ from .versioning import compare_versions
 
 
 def _check_stale(conn, day: int) -> None:
-    if day < get_max_day(conn):
+    if day < get_max_day(conn) - 14:
         raise err(409, "stale_time", "day is stale")
 
 
