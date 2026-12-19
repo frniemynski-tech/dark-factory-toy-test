@@ -94,7 +94,9 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             severity INTEGER NOT NULL,
             likelihood INTEGER NOT NULL,
             published_day INTEGER NOT NULL,
-            exploited_day INTEGER
+            exploited_day INTEGER,
+            amended_day INTEGER,
+            withdrawn_day INTEGER
         );
         CREATE TABLE IF NOT EXISTS plans (
             day INTEGER PRIMARY KEY,
