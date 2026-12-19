@@ -811,8 +811,8 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
     # Update advisory
     # Assuming 'amended_day' column exists.
     conn.execute(
-        "UPDATE advisories SET ranges_json=?, severity=?, amended_day=?, day_set=? WHERE advisory_id=?",
-        (new_ranges, new_severity, day, day, aid)
+        "UPDATE advisories SET ranges_json=?, severity=?, day_set=? WHERE advisory_id=?",
+        (new_ranges, new_severity, day, aid)
     )
 
     _accept_day(conn, day)
