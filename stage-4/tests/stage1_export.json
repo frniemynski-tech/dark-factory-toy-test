@@ -1,0 +1,125 @@
+{
+  "format": "exposure-stage1",
+  "version": 1,
+  "max_day": 3,
+  "teams": [{"team_id": "t1", "token": "teamtok1"}],
+  "feed_token": "feedtok1",
+  "scanner_token": "scantok1",
+  "ops_token": "opstok1",
+  "deployments": [
+    {
+      "deployment_id": "d1",
+      "team_id": "t1",
+      "criticality": 3,
+      "windows": [1, 2, 3, 4, 5],
+      "last_scan_day": 2,
+      "packages": [{"package": "libz", "version": "1.0.0"}]
+    }
+  ],
+  "releases": [
+    {"package": "libz", "version": "1.0.0", "day": 1},
+    {"package": "libz", "version": "1.2.0", "day": 1}
+  ],
+  "advisories": [
+    {
+      "advisory_id": "A1",
+      "package": "libz",
+      "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+      "severity": 75,
+      "likelihood": 500,
+      "published_day": 1,
+      "exploited_day": null
+    }
+  ],
+  "plans": [
+    {
+      "day": 3,
+      "slots": 5,
+      "upgrades": [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]
+    }
+  ],
+  "exposures": [
+    {
+      "deployment_id": "d1",
+      "advisory_id": "A1",
+      "package": "libz",
+      "opened_day": 2,
+      "fix_by": 32,
+      "closed_day": null
+    }
+  ],
+  "idempotency": [
+    {
+      "caller_scope": "feed",
+      "idem_key": "a1",
+      "path": "/advisories",
+      "body_hash": "57b571cde5b2c87f1105e7669fb55fb6ae46342f2bc694194b0d7c6a2f9a52ee",
+      "status": 201,
+      "response": {
+        "advisory": {
+          "advisory_id": "A1",
+          "package": "libz",
+          "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+          "severity": 75,
+          "likelihood": 500,
+          "published_day": 1,
+          "exploited_day": null
+        }
+      }
+    },
+    {
+      "caller_scope": "feed",
+      "idem_key": "r1",
+      "path": "/releases",
+      "body_hash": "3b4de6d8530fb880fa34b27691ae76ba759356a4c2d193654e70c4f127ceeaf7",
+      "status": 201,
+      "response": {"release": {"package": "libz", "version": "1.0.0", "day": 1}}
+    },
+    {
+      "caller_scope": "feed",
+      "idem_key": "r2",
+      "path": "/releases",
+      "body_hash": "e3056676ec47336908d3eb8df5d9baa0033cad80cf716747328f20e0e0c6878c",
+      "status": 201,
+      "response": {"release": {"package": "libz", "version": "1.2.0", "day": 1}}
+    },
+    {
+      "caller_scope": "ops",
+      "idem_key": "p1",
+      "path": "/plans",
+      "body_hash": "e3b82e799976710da87fa88ebe644a5540d369fb7da78812b9fc26f3669f02b4",
+      "status": 201,
+      "response": {
+        "plan": {
+          "day": 3,
+          "slots": 5,
+          "upgrades": [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]
+        }
+      }
+    },
+    {
+      "caller_scope": "scanner",
+      "idem_key": "s1",
+      "path": "/deployments/d1/scans",
+      "body_hash": "807084bf5c64396a420ce5dbe817766d3b6142aa8b2e49530377c02afb7aef9c",
+      "status": 200,
+      "response": {
+        "deployment": {
+          "deployment_id": "d1",
+          "team_id": "t1",
+          "criticality": 3,
+          "windows": [1, 2, 3, 4, 5],
+          "last_scan_day": 2,
+          "packages": [{"package": "libz", "version": "1.0.0"}]
+        }
+      }
+    }
+  ],
+  "token_history": ["feedtok1", "opstok1", "scantok1", "teamtok1"],
+  "active_tokens": [
+    {"token": "feedtok1", "role": "feed", "team_id": null, "caller_scope": "feed", "active": 1},
+    {"token": "opstok1", "role": "ops", "team_id": null, "caller_scope": "ops", "active": 1},
+    {"token": "scantok1", "role": "scanner", "team_id": null, "caller_scope": "scanner", "active": 1},
+    {"token": "teamtok1", "role": "team", "team_id": "t1", "caller_scope": "team:t1", "active": 1}
+  ]
+}
