@@ -209,7 +209,7 @@ def export_state(conn) -> dict[str, Any]:
         })
     plans = []
     for p in rows("SELECT day, slots, upgrades_json FROM plans ORDER BY day"):
-        plans.append({"day": p["day"], "slots": p["slots"], "upgrades": jload(p["upgrades_json"])}))
+        plans.append({"day": p["day"], "slots": p["slots"], "upgrades": jload(p["upgrades_json"])})
     exposures = []
     for e in rows("SELECT deployment_id, advisory_id, ecosystem, package, opened_day, fix_by, closed_day, via_json FROM exposures ORDER BY id"):
         exposures.append({"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"], "ecosystem": e["ecosystem"], "package": e["package"], "opened_day": e["opened_day"], "fix_by": e["fix_by"], "closed_day": e["closed_day"], "via": jload(e.get("via_json") or "[]")})
@@ -367,7 +367,7 @@ def import_state(conn, body: dict[str, Any]) -> None:
             raise err(422, "validation_failed", "last_scan_day invalid")
         if dep_id in seen_deps:
             raise err(422, "validation_failed", "duplicate deployment")
-        seen_deps.abspathd(dep_id)
+        seen_deps.add(dep_id)
         conn.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows_json,last_scan_day) VALUES(?,?,?,?,?)",
                      (dep_id, team_id, criticality, jdump(windows), lsd))
         pkgs = do["packages"]
@@ -1035,9 +1035,9 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         dep_id = r["deployment_id"]
         adv_id = r["advisory_id"]
         
-        # Check if exposure is open at ref_day.
-        # If as_of is None, ref_day is max_day, so we check against closed_day IS NULL.
-        # If as_of is not None, ref_day is as_of, we check using opened_day and closed_day relative to ref_day.
+        # Determine if the exposure is open at ref_day.
+        # This check should align with the SQL WHERE clause for as_of != None,
+        # and with closed_day IS NULL for as_of is None.
         is_open_at_ref_day = (
             (as_of is None and r["closed_day"] is None) or
             (as_of is not None and r["opened_day"] <= ref_day and (r["closed_day"] is None or r["closed_day"] > ref_day))
@@ -1047,7 +1047,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         is_accepted_on_ref_day = False
         if is_open_at_ref_day:
             acceptance_row = conn.execute(
-                "SELECT 1 FROM acceptances WHERE deployment_id=? AND advisory_id=? AND day <= ? AND "until" >= ?",
+                "SELECT 1 FROM acceptances WHERE deployment_id=? AND advisory_id=? AND day <= ? AND \"until\" >= ?",
                 (dep_id, adv_id, ref_day, ref_day),
             ).fetchone()
             if acceptance_row is not None:
@@ -1062,7 +1062,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
 
     # Reassign 'rows' to the filtered list and proceed with pagination and item creation
     rows = filtered_rows
-    has_more = len(rows) > limit
+    has_more = len(rows) > limit # Adjust has_more based on the original limit potentially cut by filtering
     rows = rows[:limit]
 
     pkg_cache: dict[tuple[str, int | None], dict[tuple[str, str], str]] = {}
