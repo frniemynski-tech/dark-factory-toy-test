@@ -131,11 +131,9 @@ def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> No
             continue
         advisory = load_advisory_row(adv_row)
         start_day = advisory_coverage_start_day(conn, adv_row, adv_id)
-        if int(ex["opened_day"]) < start_day:
-            conn.execute(
-                "UPDATE exposures SET opened_day=?, fix_by=? WHERE id=?",
-                (start_day, fix_by_for(start_day, advisory["severity"]), ex["id"]),
-            )
+        # Per SPEC_STAGE_4 replay semantics, do not move an existing exposure's opened_day
+        # forward when advisories are amended or late scans arrive. The opened_day must
+        # record the first moment the exposure held. Leave stored opened_day unchanged.
         if not exposure_is_open_for(version, advisory):
             conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, ex["id"]))
 
