@@ -83,11 +83,20 @@ def _severity_as_of(conn, advisory_id: str, read_day: int) -> int:
     ).fetchall()
     for ar in amend_rows:
         payload = jload(ar["payload_json"] or "{}")
-        if "severity" in payload and payload["severity"] is not None:
+        # Try common locations for severity and coerce robustly
+        sev_candidate = None
+        if "severity" in payload:
+            sev_candidate = payload.get("severity")
+        elif isinstance(payload.get("advisory"), dict) and "severity" in payload.get("advisory"):
+            sev_candidate = payload["advisory"]["severity"]
+        if sev_candidate is not None:
             try:
-                return int(payload["severity"])
+                return int(str(sev_candidate))
             except Exception:
-                return 0
+                try:
+                    return int(sev_candidate)
+                except Exception:
+                    return 0
     adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone()
     return int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
 
