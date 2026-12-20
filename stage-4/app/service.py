@@ -74,6 +74,24 @@ def _check_as_of(conn, as_of: int | None) -> int | None:
     return as_of
 
 
+def _severity_as_of(conn, advisory_id: str, read_day: int) -> int:
+    # Return the advisory severity as of read_day: prefer most recent amendment with severity <= read_day,
+    # otherwise fallback to advisories table severity.
+    amend_rows = conn.execute(
+        "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
+        (f"/advisories/{advisory_id}/amendments", read_day),
+    ).fetchall()
+    for ar in amend_rows:
+        payload = jload(ar["payload_json"] or "{}")
+        if "severity" in payload and payload["severity"] is not None:
+            try:
+                return int(payload["severity"])
+            except Exception:
+                return 0
+    adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone()
+    return int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+
+
 def _record_scan(conn, deployment_id: str, day: int, packages: list[dict[str, Any]]) -> None:
     conn.execute(
         "INSERT INTO deployment_scans(deployment_id, day, packages_json) VALUES(?,?,?)",
@@ -1029,28 +1047,8 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited = exploited_day is not None and exploited_day <= ref_day
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
-        # Resolve severity as of read_day.
-        # Prefer the most recent amendment payload that included a severity and whose day <= read_day.
-        amend_rows = conn.execute(
-            "SELECT payload_json, day FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
-            (f"/advisories/{r['advisory_id']}/amendments", read_day),
-        ).fetchall()
-        sev_now = None
-        for ar in amend_rows:
-            payload = jload(ar["payload_json"] or "{}")
-            if "severity" in payload and payload["severity"] is not None:
-                try:
-                    sev_now = int(payload["severity"])
-                except Exception:
-                    sev_now = 0
-                break
-        if sev_now is None:
-            # No amendment with severity before read_day; use advisories table severity as the authoritative value
-            adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
-            if adv_sev_row is not None:
-                sev_now = int(adv_sev_row["severity"])
-            else:
-                sev_now = 0
+        # Resolve severity as of read_day using helper
+        sev_now = _severity_as_of(conn, r["advisory_id"], read_day)
         # Compute fix_by using the stored opened_day and the severity as of the read day
         fix_by = fix_by_for(int(r["opened_day"]), sev_now)
         accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
@@ -1462,25 +1460,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
             severity_now = int(r["severity"])
         else:
             # prefer most recent amendment with severity up to as_of
-            read_day = as_of
-            amend_rows = conn.execute(
-                "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
-                (f"/advisories/{r['advisory_id']}/amendments", read_day),
-            ).fetchall()
-            sev_now = None
-            for ar in amend_rows:
-                payload = jload(ar["payload_json"] or "{}")
-                if "severity" in payload and payload["severity"] is not None:
-                    try:
-                        sev_now = int(payload["severity"])
-                    except Exception:
-                        sev_now = 0
-                    break
-            if sev_now is None:
-                adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
-                severity_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
-            else:
-                severity_now = sev_now
+            severity_now = _severity_as_of(conn, r["advisory_id"], as_of)
         fix_by = fix_by_for(int(r["opened_day"]) if "opened_day" in r.keys() else max_day, severity_now)
         # fallback: if opened_day not selected in this query, use stored fix_by
         if "opened_day" not in r.keys():
