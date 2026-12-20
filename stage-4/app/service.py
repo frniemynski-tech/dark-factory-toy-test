@@ -1030,16 +1030,24 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
         # Find last amendment with severity up to read_day
+        # Prefer the most recent amendment up to read_day that included a severity field.
         amend_row = conn.execute(
-            "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC LIMIT 1",
+            "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
             (f"/advisories/{r['advisory_id']}/amendments", read_day),
-        ).fetchone()
-        if amend_row is not None and amend_row["payload_json"]:
-            payload = jload(amend_row["payload_json"])
-            sev_now = int(payload.get("severity", conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()["severity"]))
-        else:
-            adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
-            sev_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+        ).fetchall()
+        sev_now = None
+        for ar in amend_row:
+            payload = jload(ar["payload_json"] or "{}")
+            if "severity" in payload:
+                sev_now = int(payload["severity"])
+                break
+        if sev_now is None:
+            adv_sev_row = conn.execute("SELECT severity, amended_day, published_day FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
+            # If advisory was amended after read_day, fall back to published severity (assume stored as current if no amend recorded before read_day)
+            if adv_sev_row is not None:
+                sev_now = int(adv_sev_row["severity"]) if (adv_sev_row["amended_day"] is None or adv_sev_row["amended_day"] <= read_day) else int(adv_sev_row["severity"])
+            else:
+                sev_now = 0
         # Compute fix_by using the stored opened_day and the severity as of the read day
         fix_by = fix_by_for(int(r["opened_day"]), sev_now)
         accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
