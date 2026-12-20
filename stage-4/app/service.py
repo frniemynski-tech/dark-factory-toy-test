@@ -1046,6 +1046,69 @@ def _late_scan_closed_at_known(conn, deployment_id: str, advisory_id: str, as_of
     return ev is not None
 
 
+def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None) -> list[dict[str, Any]]:
+    if known is None:
+        return []
+    cutoff = stage4_engine.get_known_cutoff_seq(conn, known)
+    if cutoff is None:
+        return []
+    late_scan_deps = {
+        str(jload(r["payload_json"]).get("deployment_id"))
+        for r in conn.execute(
+            "SELECT payload_json FROM request_events WHERE kind='scan' AND day<=? AND seq>=?",
+            (as_of, cutoff),
+        ).fetchall()
+        if jload(r["payload_json"]).get("deployment_id")
+    }
+    if not late_scan_deps:
+        return []
+    out: list[dict[str, Any]] = []
+    for dep_id in sorted(late_scan_deps):
+        if deployment_id is not None and dep_id != deployment_id:
+            continue
+        dep = get_deployment_row(conn, dep_id)
+        if dep is None:
+            continue
+        if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+            continue
+        # Latest scan for this deployment accepted before cutoff (or fallback to latest scan with day <= known)
+        scan_ev = conn.execute(
+            "SELECT day, payload_json FROM request_events WHERE kind='scan' AND seq<? ORDER BY seq DESC",
+            (cutoff,),
+        ).fetchall()
+        pkgs_map: dict[tuple[str, str], str] = {}
+        for ev in scan_ev:
+            pl = jload(ev["payload_json"])
+            if pl.get("deployment_id") == dep_id and int(ev["day"]) <= as_of:
+                pkgs_map = {(x["ecosystem"], x["package"]): x["version"] for x in pl.get("packages", [])}
+                break
+        if not pkgs_map:
+            continue
+        closed_rows = conn.execute(
+            """
+            SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.package, e.opened_day, e.fix_by, e.closed_day, e.via_json,
+                   d.criticality, a.severity, a.exploited_day, a.ranges_json, a.published_day, a.withdrawn_day
+            FROM exposures e
+            JOIN deployments d ON d.deployment_id = e.deployment_id
+            JOIN advisories a ON a.advisory_id = e.advisory_id
+            WHERE e.deployment_id=? AND e.closed_day IS NOT NULL AND e.closed_day<=? AND e.opened_day<=?
+            """,
+            (dep_id, as_of, as_of),
+        ).fetchall()
+        for r in closed_rows:
+            if ecosystem is not None and r["ecosystem"] != ecosystem:
+                continue
+            ver = pkgs_map.get((r["ecosystem"], r["package"]))
+            if not ver:
+                continue
+            adv = load_advisory_row(r)
+            if r["withdrawn_day"] is not None and int(r["withdrawn_day"]) <= as_of:
+                continue
+            if exposure_is_open_for(ver, adv):
+                out.append(dict(r))
+    return out
+
+
 def _exploited_day_known(conn, advisory_id: str, known: int | None) -> int | None:
     row = conn.execute(
         "SELECT exploited_day FROM advisories WHERE advisory_id=?",
@@ -1134,6 +1197,40 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
             "accepted_until": accepted_until,
             "via": jload(r["via_json"] or "[]"),
         })
+    if known is not None and as_of is not None:
+        existing_keys = {(it["deployment_id"], it["advisory_id"]) for it in items}
+        for r in _late_scan_reopen_rows(conn, as_of, known, caller, deployment_id, ecosystem):
+            dep_id = r["deployment_id"]
+            adv_id = r["advisory_id"]
+            if (dep_id, adv_id) in existing_keys:
+                continue
+            if after is not None and (dep_id, adv_id) <= after:
+                continue
+            pkgs = _deployment_packages_at(conn, dep_id, as_of)
+            pmap = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
+            version = pmap.get((r["ecosystem"], r["package"]), "")
+            exploited_day = _exploited_day_known(conn, adv_id, known)
+            exploited = exploited_day is not None and exploited_day <= ref_day
+            sev_now = _severity_as_of(conn, adv_id, as_of)
+            fix_by = fix_by_for(int(r["opened_day"]), sev_now)
+            accepted_until = stage4_engine.acceptance_covering(conn, dep_id, adv_id, ref_day, known=known)
+            overdue = (ref_day > fix_by) and accepted_until is None
+            items.append({
+                "deployment_id": dep_id,
+                "advisory_id": adv_id,
+                "ecosystem": r["ecosystem"],
+                "package": r["package"],
+                "version": version,
+                "opened_day": int(r["opened_day"]),
+                "fix_by": fix_by,
+                "exploited": exploited,
+                "overdue": overdue,
+                "accepted_until": accepted_until,
+                "via": jload(r["via_json"] or "[]"),
+            })
+        items.sort(key=lambda x: (x["deployment_id"], x["advisory_id"]))
+        has_more = len(items) > limit
+        items = items[:limit]
     return items, has_more
 
 # ---------- plans ----------
@@ -1515,6 +1612,10 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
             "WHERE e.opened_day <= ? AND (e.closed_day IS NULL OR e.closed_day > ?)",
             (as_of, as_of),
         ).fetchall()
+    if as_of is not None and known is not None:
+        seen_pairs = {(r["deployment_id"], r["advisory_id"]) for r in open_rows}
+        extra_rows = _late_scan_reopen_rows(conn, as_of, known, caller, None, None)
+        open_rows = list(open_rows) + [er for er in extra_rows if (er["deployment_id"], er["advisory_id"]) not in seen_pairs]
     open_exposures = len(open_rows)
     overdue = 0
     exploited_open = 0
