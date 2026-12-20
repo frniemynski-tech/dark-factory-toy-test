@@ -470,3 +470,22 @@ def get_summary(authorization: str | None = Header(default=None), as_of: str | N
     with tx(immediate=False) as conn:
         s = service.get_summary(conn, as_of=asof, known=known_day)
     return JSONResponse(status_code=200, content=s)
+
+
+@app.get("/_debug/db/amendments")
+def debug_amendments(advisory: str | None = Query(default=None)) -> JSONResponse:
+    # Developer-only debug endpoint: return advisory_amend request_events for an advisory
+    with tx(immediate=False) as conn:
+        if advisory is None:
+            rows = [dict(r) for r in conn.execute("SELECT seq, day, path, payload_json FROM request_events WHERE kind='advisory_amend' ORDER BY day, seq").fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute("SELECT seq, day, path, payload_json FROM request_events WHERE kind='advisory_amend' AND path LIKE ? ORDER BY day, seq", (f"/advisories/{advisory}/%",)).fetchall()]
+    # Coerce payload into JSON structure for easier reading
+    out = []
+    for r in rows:
+        try:
+            payload = json.loads(r['payload_json'])
+        except Exception:
+            payload = r['payload_json']
+        out.append({"seq": r['seq'], "day": r['day'], "path": r['path'], "payload": payload})
+    return JSONResponse(status_code=200, content={"request_events": out})
