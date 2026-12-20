@@ -4,6 +4,7 @@ from typing import Any
 from .db import get_as_of_floor, get_import_floor_day, get_max_day, jdump, jload, set_as_of_floor, set_import_floor_day, set_max_day
 from .exposure import (
     compute_weight,
+    exposure_is_open_for,
     fix_by_for,
     load_advisory_row,
     open_exposures_for_new_advisory,
