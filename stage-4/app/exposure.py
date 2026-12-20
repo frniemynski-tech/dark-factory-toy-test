@@ -17,6 +17,21 @@ def fix_by_for(opened_day: int, severity: int) -> int:
     return opened_day + delta
 
 
+def advisory_coverage_start_day(conn, advisory_row: Any, advisory_id: str) -> int:
+    published = int(advisory_row["published_day"])
+    path = f"/advisories/{advisory_id}/amendments"
+    rows = conn.execute(
+        "SELECT day, payload_json FROM request_events WHERE kind='advisory_amend' AND path=? ORDER BY seq DESC",
+        (path,),
+    ).fetchall()
+    for r in rows:
+        payload = jload(r["payload_json"] or "{}")
+        if "ranges" in payload:
+            return max(published, int(r["day"]))
+    amended = advisory_row["amended_day"]
+    return max(published, int(amended)) if amended is not None else published
+
+
 def advisory_matches_version(advisory: dict[str, Any], version: str) -> bool:
     eco = advisory["ecosystem"]
     for rng in advisory["ranges"]:
@@ -99,7 +114,7 @@ def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> No
     current = {(r["ecosystem"], r["package"]): r["version"] for r in pkg_rows}
 
     open_rows = conn.execute(
-        "SELECT id, advisory_id, ecosystem, package FROM exposures WHERE deployment_id=? AND closed_day IS NULL",
+        "SELECT id, advisory_id, ecosystem, package, opened_day FROM exposures WHERE deployment_id=? AND closed_day IS NULL",
         (deployment_id,),
     ).fetchall()
     open_by_adv = {r["advisory_id"]: r for r in open_rows}
@@ -108,13 +123,19 @@ def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> No
         pkg_key = (ex["ecosystem"], ex["package"])
         version = current.get(pkg_key)
         adv_row = conn.execute(
-            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE advisory_id=?",
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day FROM advisories WHERE advisory_id=?",
             (adv_id,),
         ).fetchone()
         if adv_row is None:
             conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, ex["id"]))
             continue
         advisory = load_advisory_row(adv_row)
+        start_day = advisory_coverage_start_day(conn, adv_row, adv_id)
+        if int(ex["opened_day"]) < start_day:
+            conn.execute(
+                "UPDATE exposures SET opened_day=?, fix_by=? WHERE id=?",
+                (start_day, fix_by_for(start_day, advisory["severity"]), ex["id"]),
+            )
         if not exposure_is_open_for(version, advisory):
             conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, ex["id"]))
 
@@ -126,7 +147,7 @@ def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> No
 
     for (eco, pkg), version in current.items():
         adv_rows = conn.execute(
-            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day FROM advisories WHERE ecosystem=? AND package=?",
+            "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day FROM advisories WHERE ecosystem=? AND package=?",
             (eco, pkg),
         ).fetchall()
         for arow in adv_rows:
@@ -134,14 +155,16 @@ def recompute_exposures_for_deployment(conn, deployment_id: str, day: int) -> No
             if advisory["advisory_id"] in still_open:
                 continue
             if exposure_is_open_for(version, advisory):
-                fb = fix_by_for(day, advisory["severity"])
+                start_day_adv = advisory_coverage_start_day(conn, arow, advisory["advisory_id"])
+                opened_day = max(day, start_day_adv)
+                fb = fix_by_for(opened_day, advisory["severity"])
                 via = _build_via(conn, deployment_id, eco, pkg, version)
                 conn.execute(
                     """
                     INSERT INTO exposures(deployment_id, advisory_id, ecosystem, package, opened_day, fix_by, closed_day, via_json)
                     VALUES(?,?,?,?,?,?,NULL,?)
                     """,
-                    (deployment_id, advisory["advisory_id"], eco, pkg, day, fb, jdump(via)),
+                    (deployment_id, advisory["advisory_id"], eco, pkg, opened_day, fb, jdump(via)),
                 )
                 still_open.add(advisory["advisory_id"])
 
