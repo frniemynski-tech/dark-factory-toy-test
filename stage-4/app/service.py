@@ -1198,6 +1198,30 @@ def _replacement_safe(conn, deployment_id: str, eco: str, pkg: str, old_v: str, 
     return True
 
 
+def _plan_compatible(conn, upgrades: list[dict[str, Any]]) -> bool:
+    by_dep: dict[str, list[dict[str, Any]]] = {}
+    for u in upgrades:
+        by_dep.setdefault(u["deployment_id"], []).append(u)
+    for dep_id, ups in by_dep.items():
+        running = _running_state(conn, dep_id)
+        moved: set[tuple[str, str]] = set()
+        for u in ups:
+            key = (u["ecosystem"], u["package"])
+            running[key] = u["version"]
+            moved.add(key)
+        for (eco, pkg), ver in running.items():
+            reqs = _release_requires(conn, eco, pkg, ver)
+            if reqs is None:
+                continue
+            for req in reqs:
+                dep = (req.get("ecosystem", "plain"), req["package"])
+                if dep not in running:
+                    continue
+                if ((eco, pkg) in moved or dep in moved) and not _req_holds(req, running.get(dep)):
+                    return False
+    return True
+
+
 def _requirements_problem(conn, running: dict[tuple[str, str], str], moved: set[tuple[str, str]]):
     for (eco, pkg), ver in running.items():
         reqs = _release_requires(conn, eco, pkg, ver)
@@ -1349,6 +1373,8 @@ def create_plan(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             new_upgrades.append(a)
             pkg_index[key] = (len(new_upgrades) - 1, a)
         if not ok or _plan_slots_used(new_upgrades) > slots:
+            continue
+        if not _plan_compatible(conn, new_upgrades):
             continue
         upgrades = new_upgrades
 
