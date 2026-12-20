@@ -1046,7 +1046,7 @@ def _late_scan_closed_at_known(conn, deployment_id: str, advisory_id: str, as_of
     return ev is not None
 
 
-def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None) -> list[dict[str, Any]]:
+def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str, Any] | None, deployment_id: str | None, ecosystem: str | None) -> list[dict[str, Any]]:
     if known is None:
         return []
     cutoff = stage4_engine.get_known_cutoff_seq(conn, known)
@@ -1069,7 +1069,7 @@ def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str
         dep = get_deployment_row(conn, dep_id)
         if dep is None:
             continue
-        if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+        if caller is not None and caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
             continue
         # Latest scan for this deployment accepted before cutoff (or fallback to latest scan with day <= known)
         scan_ev = conn.execute(
@@ -1621,7 +1621,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
         ).fetchall()
     if as_of is not None and known is not None:
         seen_pairs = {(r["deployment_id"], r["advisory_id"]) for r in open_rows}
-        extra_rows = _late_scan_reopen_rows(conn, as_of, known, caller, None, None)
+        extra_rows = _late_scan_reopen_rows(conn, as_of, known, None, None, None)
         merged_rows = [dict(r) for r in open_rows]
         for er in extra_rows:
             key = (er["deployment_id"], er["advisory_id"])
