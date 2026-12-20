@@ -115,6 +115,8 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
             (dep_id, advisory_id),
         ).fetchone()
         if matches and open_row is None:
+            # Use spec: opened_day is the moment exposure first holds (replay order)
+            # record_event already assigns a seq for this amendment caller; use day as opened_day
             fb = fix_by_for(day, advisory["severity"])
             via = _build_via(conn, dep_id, advisory["ecosystem"], advisory["package"], version)
             conn.execute(
