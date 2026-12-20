@@ -1022,6 +1022,26 @@ def create_acceptance(conn, caller: dict[str, Any], body: dict[str, Any]) -> tup
 
 # ---------- exposures listing ----------
 
+def _exploited_day_known(conn, advisory_id: str, known: int | None) -> int | None:
+    row = conn.execute(
+        "SELECT exploited_day FROM advisories WHERE advisory_id=?",
+        (advisory_id,),
+    ).fetchone()
+    if row is None or row["exploited_day"] is None:
+        return None
+    if known is None:
+        return int(row["exploited_day"])
+    ev = conn.execute(
+        "SELECT seq FROM request_events WHERE kind='exploited' AND path=? ORDER BY seq ASC LIMIT 1",
+        (f"/advisories/{advisory_id}/exploited",),
+    ).fetchone()
+    if ev is not None:
+        cutoff = stage4_engine.get_known_cutoff_seq(conn, known)
+        if cutoff is not None and int(ev["seq"]) >= cutoff:
+            return None
+    return int(row["exploited_day"])
+
+
 def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecosystem: str | None, limit: int, after: tuple[str, str] | None, as_of: int | None = None, known: int | None = None) -> tuple[list[dict[str, Any]], bool]:
     _check_as_of(conn, as_of)
     as_of, known = stage4_engine.check_as_of_known(conn, as_of, known)
@@ -1063,11 +1083,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
             pkgs = _deployment_packages_at(conn, dep_id, as_of)
             pkg_cache[cache_key] = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
         version = pkg_cache[cache_key].get((r["ecosystem"], r["package"]), "")
-        adv_row = conn.execute(
-            "SELECT exploited_day FROM advisories WHERE advisory_id=?",
-            (r["advisory_id"],),
-        ).fetchone()
-        exploited_day = int(adv_row["exploited_day"]) if (adv_row is not None and adv_row["exploited_day"] is not None) else None
+        exploited_day = _exploited_day_known(conn, r["advisory_id"], known)
         exploited = exploited_day is not None and exploited_day <= ref_day
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
@@ -1481,7 +1497,7 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     risk = 0
     crit_cache: dict[str, int] = {}
     for r in open_rows:
-        exploited_day = int(r["exploited_day"]) if r["exploited_day"] is not None else None
+        exploited_day = _exploited_day_known(conn, r["advisory_id"], known)
         accepted_until = stage4_engine.acceptance_covering(conn, r["deployment_id"], r["advisory_id"], max_day, known=known)
         # Determine severity as of max_day (when as_of provided) or current stored severity
         if as_of is None:
