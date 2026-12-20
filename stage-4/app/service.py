@@ -1457,7 +1457,30 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     for r in open_rows:
         exploited_day = int(r["exploited_day"]) if r["exploited_day"] is not None else None
         accepted_until = stage4_engine.acceptance_covering(conn, r["deployment_id"], r["advisory_id"], max_day, known=known)
-        severity_now = int(r["severity"])
+        # Determine severity as of max_day (when as_of provided) or current stored severity
+        if as_of is None:
+            severity_now = int(r["severity"])
+        else:
+            # prefer most recent amendment with severity up to as_of
+            read_day = as_of
+            amend_rows = conn.execute(
+                "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
+                (f"/advisories/{r['advisory_id']}/amendments", read_day),
+            ).fetchall()
+            sev_now = None
+            for ar in amend_rows:
+                payload = jload(ar["payload_json"] or "{}")
+                if "severity" in payload and payload["severity"] is not None:
+                    try:
+                        sev_now = int(payload["severity"])
+                    except Exception:
+                        sev_now = 0
+                    break
+            if sev_now is None:
+                adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
+                severity_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+            else:
+                severity_now = sev_now
         fix_by = fix_by_for(int(r["opened_day"]) if "opened_day" in r.keys() else max_day, severity_now)
         # fallback: if opened_day not selected in this query, use stored fix_by
         if "opened_day" not in r.keys():
