@@ -216,7 +216,7 @@ def reset_state(conn, body: dict[str, Any]) -> None:
         seen_dep_ids.add(dep_id)
         parsed_deps.append({"deployment_id": dep_id, "team_id": team_id, "criticality": criticality, "windows": windows})
 
-    for table in ["idempotency", "exposures", "plans", "advisories", "releases", "deployment_packages", "deployments", "tokens", "token_history", "teams", "meta", "yanks", "freezes", "deployment_scans", "deployment_changes"]:
+    for table in ["idempotency", "exposures", "plans", "advisories", "releases", "deployment_packages", "deployments", "tokens", "token_history", "teams", "meta", "yanks", "freezes", "deployment_scans", "deployment_changes", "request_events", "acceptances"]:
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO meta(key, value) VALUES('max_day','0')")
     conn.execute("INSERT INTO meta(key, value) VALUES('as_of_floor','0')")
