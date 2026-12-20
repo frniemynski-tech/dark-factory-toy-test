@@ -410,6 +410,7 @@ def get_exposures(
     limit: str | None = Query(default=None),
     after: str | None = Query(default=None),
     as_of: str | None = Query(default=None),
+    known: str | None = Query(default=None),
 ) -> JSONResponse:
     caller = get_caller(get_bearer(authorization))
     require_role(caller, {"team", "ops"})
@@ -417,11 +418,12 @@ def get_exposures(
     aft = parse_after(after)
     eco = parse_ecosystem_value(ecosystem) if ecosystem is not None else None
     asof = parse_as_of(as_of)
+    known_day = parse_known(known)
     with tx(immediate=False) as conn:
         if deployment_id is not None:
             dep = service.get_deployment_row(conn, deployment_id)
             require_deployment_access(caller, dep)
-        items, has_more = service.list_exposures(conn, caller, deployment_id, eco, lim, aft, as_of=asof)
+        items, has_more = service.list_exposures(conn, caller, deployment_id, eco, lim, aft, as_of=asof, known=known_day)
     return JSONResponse(status_code=200, content={"exposures": items, "has_more": has_more})
 
 
