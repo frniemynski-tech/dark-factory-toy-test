@@ -115,16 +115,24 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
             (dep_id, advisory_id),
         ).fetchone()
         if matches and open_row is None:
-            # Use spec: opened_day is the moment exposure first holds (replay order)
-            # record_event already assigns a seq for this amendment caller; use day as opened_day
-            fb = fix_by_for(day, advisory["severity"])
+            # Do NOT retroactively change opened_day for existing exposures via amendment.
+            # Only create a new exposure when an advisory newly covers a deployment at this moment.
+            # The opened_day should be the first day the deployment had the vulnerable version
+            # as seen by the scan; for an amendment we should use start_day from advisory_coverage_start_day
+            # and the current scan `day` as the moment the deployment runs the version.
+            # Compute opened_day as max(day, start_day_adv) where start_day_adv is derived below.
+            # Find coverage start from advisory history
+            from .exposure import advisory_coverage_start_day
+            start_day_adv = advisory_coverage_start_day(conn, conn.execute("SELECT amended_day,published_day,ranges_json FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone(), advisory_id)
+            opened_day = max(day, start_day_adv)
+            fb = fix_by_for(opened_day, advisory["severity"])
             via = _build_via(conn, dep_id, advisory["ecosystem"], advisory["package"], version)
             conn.execute(
                 """
                 INSERT INTO exposures(deployment_id, advisory_id, ecosystem, package, opened_day, fix_by, closed_day, via_json)
                 VALUES(?,?,?,?,?,?,NULL,?)
                 """,
-                (dep_id, advisory_id, advisory["ecosystem"], advisory["package"], day, fb, jdump(via)),
+                (dep_id, advisory_id, advisory["ecosystem"], advisory["package"], opened_day, fb, jdump(via)),
             )
         elif (not matches) and open_row is not None:
             conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, open_row["id"]))
