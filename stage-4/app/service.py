@@ -1058,16 +1058,11 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited = exploited_day is not None and exploited_day <= ref_day
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
-        # TEMP DIAGNOSTIC: dump all advisory_amend request_events visible to this DB when doing an as_of read
-        try:
-            if as_of is not None:
-                ame = conn.execute("SELECT seq, day, path, payload_json FROM request_events WHERE kind='advisory_amend' ORDER BY day, seq").fetchall()
-                print('\nDIAG: all advisory_amend request_events for as_of read:')
-                for arow in ame:
-                    print('DIAG_ROW:', arow['seq'], arow['day'], arow['path'], arow['payload_json'])
-        except Exception:
-            pass
-        # Resolve severity as of read_day using helper
+        # No diagnostics
+        # Resolve severity as of read_day using helper which reads amendment history
+        # and falls back to the advisory's stored severity. Important: _severity_as_of
+        # must compute severity from request_events history and the advisories table
+        # without being affected by later in-transaction updates to advisories.severity.
         sev_now = _severity_as_of(conn, r["advisory_id"], read_day)
         # Compute fix_by using the stored opened_day and the severity as of the read day
         fix_by = fix_by_for(int(r["opened_day"]), sev_now)
