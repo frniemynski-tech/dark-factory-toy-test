@@ -1058,14 +1058,13 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited = exploited_day is not None and exploited_day <= ref_day
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
-        # TEMP DIAGNOSTIC: when debugging harness failure for ADV-0003 at as_of=1,
-        # print matching amendment request_events so harness logs capture them.
+        # TEMP DIAGNOSTIC: dump all advisory_amend request_events visible to this DB when doing an as_of read
         try:
-            if as_of == 1 and r["advisory_id"] == "ADV-0003":
-                ame = conn.execute("SELECT seq, day, payload_json FROM request_events WHERE kind='advisory_amend' AND path LIKE ? ORDER BY day, seq", (f"/advisories/{r['advisory_id']}/%",)).fetchall()
-                print('\nDIAG: amendments for ADV-0003 as_of=1:')
+            if as_of is not None:
+                ame = conn.execute("SELECT seq, day, path, payload_json FROM request_events WHERE kind='advisory_amend' ORDER BY day, seq").fetchall()
+                print('\nDIAG: all advisory_amend request_events for as_of read:')
                 for arow in ame:
-                    print('DIAG_ROW:', arow['seq'], arow['day'], arow['payload_json'])
+                    print('DIAG_ROW:', arow['seq'], arow['day'], arow['path'], arow['payload_json'])
         except Exception:
             pass
         # Resolve severity as of read_day using helper
