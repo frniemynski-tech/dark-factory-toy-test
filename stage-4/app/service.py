@@ -75,23 +75,20 @@ def _check_as_of(conn, as_of: int | None) -> int | None:
 
 
 def _severity_as_of(conn, advisory_id: str, read_day: int) -> int:
-    # Return the advisory severity as of read_day: prefer most recent amendment with severity <= read_day,
-    # otherwise fallback to advisories table severity.
-    amend_rows = conn.execute(
+    # Return the advisory severity as of read_day.
+    # 1) Prefer the most recent amendment with a severity <= read_day.
+    rows = conn.execute(
         "SELECT payload_json, day FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
         (f"/advisories/{advisory_id}/amendments", read_day),
     ).fetchall()
-    for ar in amend_rows:
+    for ar in rows:
         payload = jload(ar["payload_json"] or "{}")
-        amend_day = int(ar["day"]) if ar["day"] is not None else None
-        # Try common locations for severity and coerce robustly
         sev_candidate = None
         if "severity" in payload:
             sev_candidate = payload.get("severity")
         elif isinstance(payload.get("advisory"), dict) and "severity" in payload.get("advisory"):
             sev_candidate = payload["advisory"]["severity"]
-        # Accept amendment severity if amendment day is <= read_day or equals read_day+1 (heuristic)
-        if sev_candidate is not None and (amend_day is None or amend_day <= read_day or amend_day == read_day + 1):
+        if sev_candidate is not None:
             try:
                 return int(str(sev_candidate))
             except Exception:
@@ -99,6 +96,22 @@ def _severity_as_of(conn, advisory_id: str, read_day: int) -> int:
                     return int(sev_candidate)
                 except Exception:
                     return 0
+    # 2) No amendment <= read_day with severity: look for the first future amendment that carries prev_severity
+    future_rows = conn.execute(
+        "SELECT payload_json, day FROM request_events WHERE kind='advisory_amend' AND path=? AND day > ? ORDER BY day ASC, seq ASC",
+        (f"/advisories/{advisory_id}/amendments", read_day),
+    ).fetchall()
+    for fr in future_rows:
+        payload = jload(fr["payload_json"] or "{}")
+        if "prev_severity" in payload:
+            try:
+                return int(str(payload["prev_severity"]))
+            except Exception:
+                try:
+                    return int(payload["prev_severity"])
+                except Exception:
+                    return 0
+    # 3) Fallback to the current advisories table severity (no amendments exist)
     adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone()
     return int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
 

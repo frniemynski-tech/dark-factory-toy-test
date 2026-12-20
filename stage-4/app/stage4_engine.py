@@ -87,6 +87,7 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
         ranges = parse_ranges(body["ranges"], ecosystem)
         updates.append("ranges_json=?")
         params.append(jdump(ranges))
+    prev_severity = int(row["severity"]) if row["severity"] is not None else 0
     if "severity" in body:
         severity = parse_severity(body["severity"])
         updates.append("severity=?")
@@ -152,7 +153,10 @@ def amend_advisory(conn, advisory_id: str, body: dict[str, Any]) -> tuple[int, d
         if has_pkg is None:
             conn.execute("UPDATE exposures SET closed_day=? WHERE id=?", (day, ex["id"]))
 
-    record_event(conn, day, "advisory_amend", f"/advisories/{advisory_id}/amendments", {"advisory_id": advisory_id, **body})
+    amend_payload = {"advisory_id": advisory_id, **body}
+    if "severity" in body:
+        amend_payload["prev_severity"] = prev_severity
+    record_event(conn, day, "advisory_amend", f"/advisories/{advisory_id}/amendments", amend_payload)
     set_max_day(conn, day)
     return 200, {"advisory": advisory_obj(row2)}
 
