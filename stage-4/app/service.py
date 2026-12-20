@@ -1101,9 +1101,16 @@ def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str
             ver = pkgs_map.get((r["ecosystem"], r["package"]))
             if not ver:
                 continue
-            adv = load_advisory_row(r)
-            if r["withdrawn_day"] is not None and int(r["withdrawn_day"]) <= as_of:
+            adv_row = conn.execute(
+                "SELECT advisory_id, ecosystem, package, ranges_json, severity, likelihood, published_day, exploited_day, amended_day, withdrawn_day FROM advisories WHERE advisory_id=?",
+                (r["advisory_id"],),
+            ).fetchone()
+            if adv_row is None:
                 continue
+            w_day = adv_row["withdrawn_day"]
+            if w_day is not None and int(w_day) <= as_of:
+                continue
+            adv = load_advisory_row(adv_row)
             if exposure_is_open_for(ver, adv):
                 out.append(dict(r))
     return out
@@ -1615,7 +1622,13 @@ def get_summary(conn, as_of: int | None = None, known: int | None = None) -> dic
     if as_of is not None and known is not None:
         seen_pairs = {(r["deployment_id"], r["advisory_id"]) for r in open_rows}
         extra_rows = _late_scan_reopen_rows(conn, as_of, known, caller, None, None)
-        open_rows = list(open_rows) + [er for er in extra_rows if (er["deployment_id"], er["advisory_id"]) not in seen_pairs]
+        merged_rows = [dict(r) for r in open_rows]
+        for er in extra_rows:
+            key = (er["deployment_id"], er["advisory_id"])
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                merged_rows.append(dict(er))
+        open_rows = merged_rows
     open_exposures = len(open_rows)
     overdue = 0
     exploited_open = 0
