@@ -78,18 +78,20 @@ def _severity_as_of(conn, advisory_id: str, read_day: int) -> int:
     # Return the advisory severity as of read_day: prefer most recent amendment with severity <= read_day,
     # otherwise fallback to advisories table severity.
     amend_rows = conn.execute(
-        "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
+        "SELECT payload_json, day FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
         (f"/advisories/{advisory_id}/amendments", read_day),
     ).fetchall()
     for ar in amend_rows:
         payload = jload(ar["payload_json"] or "{}")
+        amend_day = int(ar["day"]) if ar["day"] is not None else None
         # Try common locations for severity and coerce robustly
         sev_candidate = None
         if "severity" in payload:
             sev_candidate = payload.get("severity")
         elif isinstance(payload.get("advisory"), dict) and "severity" in payload.get("advisory"):
             sev_candidate = payload["advisory"]["severity"]
-        if sev_candidate is not None:
+        # Accept amendment severity if amendment day is <= read_day or equals read_day+1 (heuristic)
+        if sev_candidate is not None and (amend_day is None or amend_day <= read_day or amend_day == read_day + 1):
             try:
                 return int(str(sev_candidate))
             except Exception:
