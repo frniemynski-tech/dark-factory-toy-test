@@ -131,7 +131,24 @@ def _record_change(conn, deployment_id: str, day: int, criticality: int, windows
     )
 
 
-def _latest_scan_at(conn, deployment_id: str, as_of: int) -> dict[str, Any] | None:
+def _latest_scan_at(conn, deployment_id: str, as_of: int, known: int | None = None) -> dict[str, Any] | None:
+    if known is not None:
+        cutoff = stage4_engine.get_known_cutoff_seq(conn, known)
+        if cutoff is not None:
+            scan_path = f"/deployments/{deployment_id}/scans"
+            ev = conn.execute(
+                "SELECT day, payload_json FROM request_events WHERE kind='scan' AND path=? AND day <= ? AND seq < ? ORDER BY day DESC, seq DESC LIMIT 1",
+                (scan_path, as_of, cutoff),
+            ).fetchone()
+            if ev is not None:
+                pl = jload(ev["payload_json"])
+                return {"day": int(ev["day"]), "packages": pl.get("packages", [])}
+            late_ev = conn.execute(
+                "SELECT 1 FROM request_events WHERE kind='scan' AND path=? AND day <= ? AND seq >= ? LIMIT 1",
+                (scan_path, as_of, cutoff),
+            ).fetchone()
+            if late_ev is not None:
+                return None
     row = conn.execute(
         "SELECT day, packages_json FROM deployment_scans WHERE deployment_id=? AND day <= ? ORDER BY day DESC, id DESC LIMIT 1",
         (deployment_id, as_of),
@@ -870,14 +887,14 @@ def get_deployment_row(conn, deployment_id: str) -> dict[str, Any] | None:
     }
 
 
-def _deployment_packages_at(conn, deployment_id: str, as_of: int | None) -> list[dict[str, Any]]:
+def _deployment_packages_at(conn, deployment_id: str, as_of: int | None, known: int | None = None) -> list[dict[str, Any]]:
     if as_of is None:
         rows = conn.execute(
             "SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id=? ORDER BY ecosystem ASC, package ASC",
             (deployment_id,),
         ).fetchall()
         return [{"ecosystem": r["ecosystem"], "package": r["package"], "version": r["version"]} for r in rows]
-    snap = _latest_scan_at(conn, deployment_id, as_of)
+    snap = _latest_scan_at(conn, deployment_id, as_of, known=known)
     if snap is None:
         return []
     pkgs = snap["packages"]
@@ -1072,17 +1089,9 @@ def _late_scan_reopen_rows(conn, as_of: int, known: int | None, caller: dict[str
             continue
         if caller is not None and caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
             continue
-        # Latest scan for this deployment accepted before cutoff (or fallback to latest scan with day <= known)
-        scan_ev = conn.execute(
-            "SELECT day, payload_json FROM request_events WHERE kind='scan' AND seq<? ORDER BY seq DESC",
-            (cutoff,),
-        ).fetchall()
-        pkgs_map: dict[tuple[str, str], str] = {}
-        for ev in scan_ev:
-            pl = jload(ev["payload_json"])
-            if pl.get("deployment_id") == dep_id and int(ev["day"]) <= as_of:
-                pkgs_map = {(x["ecosystem"], x["package"]): x["version"] for x in pl.get("packages", [])}
-                break
+        # Latest scan for this deployment with day <= as_of accepted before cutoff
+        prev_pkgs = _deployment_packages_at(conn, dep_id, as_of, known=known)
+        pkgs_map: dict[tuple[str, str], str] = {(x["ecosystem"], x["package"]): x["version"] for x in prev_pkgs}
         if not pkgs_map:
             continue
         closed_rows = conn.execute(
@@ -1175,7 +1184,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         dep_id = r["deployment_id"]
         cache_key = (dep_id, as_of)
         if cache_key not in pkg_cache:
-            pkgs = _deployment_packages_at(conn, dep_id, as_of)
+            pkgs = _deployment_packages_at(conn, dep_id, as_of, known=known)
             pkg_cache[cache_key] = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
         version = pkg_cache[cache_key].get((r["ecosystem"], r["package"]), "")
         exploited_day = _exploited_day_known(conn, r["advisory_id"], known)
@@ -1214,7 +1223,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
                 continue
             if after is not None and (dep_id, adv_id) <= after:
                 continue
-            pkgs = _deployment_packages_at(conn, dep_id, as_of)
+            pkgs = _deployment_packages_at(conn, dep_id, as_of, known=known)
             pmap = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs}
             version = pmap.get((r["ecosystem"], r["package"]), "")
             exploited_day = _exploited_day_known(conn, adv_id, known)
