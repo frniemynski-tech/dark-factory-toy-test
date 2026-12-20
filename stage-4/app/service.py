@@ -1029,6 +1029,7 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited = exploited_day is not None and exploited_day <= ref_day
         adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
         sev_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+        # Compute fix_by using the opened_day that applied at the time read (opened_day stored)
         fix_by = fix_by_for(int(r["opened_day"]), sev_now)
         accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
         overdue = (ref_day > fix_by) and accepted_until is None
