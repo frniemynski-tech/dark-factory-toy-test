@@ -1181,6 +1181,23 @@ def _released_versions(conn, ecosystem: str, package: str) -> list[str]:
     return [r["version"] for r in conn.execute("SELECT version FROM releases WHERE ecosystem=? AND package=?", (ecosystem, package))]
 
 
+def _replacement_safe(conn, deployment_id: str, eco: str, pkg: str, old_v: str, new_v: str, day: int) -> bool:
+    rows = conn.execute(
+        "SELECT advisory_id FROM exposures WHERE deployment_id=? AND ecosystem=? AND package=? AND closed_day IS NULL",
+        (deployment_id, eco, pkg),
+    ).fetchall()
+    for r in rows:
+        if stage4_engine.acceptance_covering(conn, deployment_id, r["advisory_id"], day) is not None:
+            continue
+        adv = conn.execute("SELECT ranges_json FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
+        if adv is None:
+            continue
+        ranges = jload(adv["ranges_json"])
+        if _advisory_closes(eco, ranges, old_v) and not _advisory_closes(eco, ranges, new_v):
+            return False
+    return True
+
+
 def _requirements_problem(conn, running: dict[tuple[str, str], str], moved: set[tuple[str, str]]):
     for (eco, pkg), ver in running.items():
         reqs = _release_requires(conn, eco, pkg, ver)
@@ -1299,19 +1316,41 @@ def create_plan(conn, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     candidates.sort(key=lambda c: (-c["weight"], c["deployment_id"], c["advisory_id"], _version_sort_key(c["ecosystem"], c["version"])))
     upgrades: list[dict[str, Any]] = []
     for c in candidates:
-        moved_here = {(u["ecosystem"], u["package"]) for u in upgrades if u["deployment_id"] == c["deployment_id"]}
-        if any((a["ecosystem"], a["package"]) in moved_here for a in c["adds"]):
-            continue
-        candidate_plan = list(upgrades)
+        new_upgrades = list(upgrades)
+        pkg_index: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
+        for i, u in enumerate(new_upgrades):
+            pkg_index[(u["deployment_id"], u["ecosystem"], u["package"])] = (i, u)
         ok = True
         for a in c["adds"]:
-            if any(u["deployment_id"] == a["deployment_id"] and u["ecosystem"] == a["ecosystem"] and u["package"] == a["package"] for u in candidate_plan):
+            key = (a["deployment_id"], a["ecosystem"], a["package"])
+            if key in pkg_index:
+                idx_old, existing = pkg_index[key]
+                if version_eq(a["ecosystem"], existing["version"], a["version"]):
+                    continue
+                adv_row = conn.execute("SELECT ranges_json FROM advisories WHERE advisory_id=?", (c["advisory_id"],)).fetchone()
+                if adv_row is None:
+                    ok = False
+                    break
+                ranges = jload(adv_row["ranges_json"])
+                if _advisory_closes(a["ecosystem"], ranges, existing["version"]):
+                    continue
+                if len(c["adds"]) != 1:
+                    ok = False
+                    break
+                if not _replacement_safe(conn, a["deployment_id"], a["ecosystem"], a["package"], existing["version"], a["version"], day):
+                    ok = False
+                    break
+                new_upgrades[idx_old] = a
+                pkg_index[key] = (idx_old, a)
+                continue
+            if any(u["deployment_id"] == a["deployment_id"] and u["ecosystem"] == a["ecosystem"] and u["package"] == a["package"] for u in new_upgrades):
                 ok = False
                 break
-            candidate_plan.append(a)
-        if not ok or _plan_slots_used(candidate_plan) > slots:
+            new_upgrades.append(a)
+            pkg_index[key] = (len(new_upgrades) - 1, a)
+        if not ok or _plan_slots_used(new_upgrades) > slots:
             continue
-        upgrades = candidate_plan
+        upgrades = new_upgrades
 
     _record_event(conn, day, "plan", "/plans", {"day": day, "slots": slots})
     conn.execute("INSERT INTO plans(day, slots, upgrades_json) VALUES(?,?,?)", (day, slots, jdump(upgrades)))
