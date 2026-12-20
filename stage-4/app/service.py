@@ -1029,23 +1029,26 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         exploited = exploited_day is not None and exploited_day <= ref_day
         # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
         read_day = as_of if as_of is not None else get_max_day(conn)
-        # Find last amendment with severity up to read_day
-        # Prefer the most recent amendment up to read_day that included a severity field.
-        amend_row = conn.execute(
-            "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
+        # Resolve severity as of read_day.
+        # Prefer the most recent amendment payload that included a severity and whose day <= read_day.
+        amend_rows = conn.execute(
+            "SELECT payload_json, day FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC",
             (f"/advisories/{r['advisory_id']}/amendments", read_day),
         ).fetchall()
         sev_now = None
-        for ar in amend_row:
+        for ar in amend_rows:
             payload = jload(ar["payload_json"] or "{}")
-            if "severity" in payload:
-                sev_now = int(payload["severity"])
+            if "severity" in payload and payload["severity"] is not None:
+                try:
+                    sev_now = int(payload["severity"])
+                except Exception:
+                    sev_now = 0
                 break
         if sev_now is None:
-            adv_sev_row = conn.execute("SELECT severity, amended_day, published_day FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
-            # If advisory was amended after read_day, fall back to published severity (assume stored as current if no amend recorded before read_day)
+            # No amendment with severity before read_day; use advisories table severity as the authoritative value
+            adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
             if adv_sev_row is not None:
-                sev_now = int(adv_sev_row["severity"]) if (adv_sev_row["amended_day"] is None or adv_sev_row["amended_day"] <= read_day) else int(adv_sev_row["severity"])
+                sev_now = int(adv_sev_row["severity"])
             else:
                 sev_now = 0
         # Compute fix_by using the stored opened_day and the severity as of the read day
