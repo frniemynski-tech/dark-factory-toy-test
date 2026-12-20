@@ -1022,6 +1022,30 @@ def create_acceptance(conn, caller: dict[str, Any], body: dict[str, Any]) -> tup
 
 # ---------- exposures listing ----------
 
+def _has_scan_acceptance_seq(conn) -> bool:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(deployment_scans)").fetchall()}
+    return "acceptance_seq" in cols
+
+
+def _late_scan_closed_at_known(conn, deployment_id: str, advisory_id: str, as_of: int, known: int | None) -> bool:
+    if known is None or not _has_scan_acceptance_seq(conn):
+        return False
+    cutoff = stage4_engine.get_known_cutoff_seq(conn, known)
+    if cutoff is None:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM deployment_scans WHERE deployment_id=? AND day<=? AND acceptance_seq IS NOT NULL AND acceptance_seq>=? LIMIT 1",
+        (deployment_id, as_of, cutoff),
+    ).fetchone()
+    if row is None:
+        return False
+    ev = conn.execute(
+        "SELECT 1 FROM exposures WHERE deployment_id=? AND advisory_id=? AND closed_day IS NOT NULL AND closed_day<=? LIMIT 1",
+        (deployment_id, advisory_id, as_of),
+    ).fetchone()
+    return ev is not None
+
+
 def _exploited_day_known(conn, advisory_id: str, known: int | None) -> int | None:
     row = conn.execute(
         "SELECT exploited_day FROM advisories WHERE advisory_id=?",
