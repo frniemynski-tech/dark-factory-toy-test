@@ -1027,9 +1027,20 @@ def list_exposures(conn, caller: dict[str, Any], deployment_id: str | None, ecos
         ).fetchone()
         exploited_day = int(adv_row["exploited_day"]) if (adv_row is not None and adv_row["exploited_day"] is not None) else None
         exploited = exploited_day is not None and exploited_day <= ref_day
-        adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
-        sev_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
-        # Compute fix_by using the opened_day that applied at the time read (opened_day stored)
+        # Determine severity as of the reference day (as_of / max_day) per SPEC_STAGE_4
+        read_day = as_of if as_of is not None else get_max_day(conn)
+        # Find last amendment with severity up to read_day
+        amend_row = conn.execute(
+            "SELECT payload_json FROM request_events WHERE kind='advisory_amend' AND path=? AND day <= ? ORDER BY day DESC, seq DESC LIMIT 1",
+            (f"/advisories/{r['advisory_id']}/amendments", read_day),
+        ).fetchone()
+        if amend_row is not None and amend_row["payload_json"]:
+            payload = jload(amend_row["payload_json"])
+            sev_now = int(payload.get("severity", conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()["severity"]))
+        else:
+            adv_sev_row = conn.execute("SELECT severity FROM advisories WHERE advisory_id=?", (r["advisory_id"],)).fetchone()
+            sev_now = int(adv_sev_row["severity"]) if adv_sev_row is not None else 0
+        # Compute fix_by using the stored opened_day and the severity as of the read day
         fix_by = fix_by_for(int(r["opened_day"]), sev_now)
         accepted_until = stage4_engine.acceptance_covering(conn, dep_id, r["advisory_id"], ref_day, known=known)
         overdue = (ref_day > fix_by) and accepted_until is None
